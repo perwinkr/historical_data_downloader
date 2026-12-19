@@ -43,6 +43,7 @@ _state_lock = threading.RLock()
 # download thread is alive and progressing.
 _last_activity_ts = 0.0
 _last_symbol = None
+_waiting_phase = None
 _heartbeat_lock = threading.Lock()
 
 
@@ -57,25 +58,40 @@ def update_heartbeat(symbol=None):
 
 def reset_heartbeat():
     """Clear the heartbeat when a new download run starts."""
-    global _last_activity_ts, _last_symbol
+    global _last_activity_ts, _last_symbol, _waiting_phase
     with _heartbeat_lock:
         _last_activity_ts = 0.0
         _last_symbol = None
+        _waiting_phase = None
 
 
-def get_heartbeat():
+def set_waiting_phase(phase_key):
+    """Mark the loop as paused waiting for the user to confirm a phase."""
+    global _waiting_phase
+    with _heartbeat_lock:
+        _waiting_phase = phase_key
+
+
+def get_heartbeat(running=True):
     """Return live activity info for the UI."""
     with _heartbeat_lock:
         ts = _last_activity_ts
         symbol = _last_symbol
-    if not ts:
-        return {"state": "idle", "last_activity": None, "seconds_ago": None, "symbol": None}
+        waiting = _waiting_phase
+    if not running or not ts:
+        return {"state": "idle", "last_activity": None, "seconds_ago": None,
+                "symbol": None, "phase": None}
     ago = round(time.time() - ts, 1)
+    if waiting:
+        state = "waiting"
+    else:
+        state = "active" if ago <= 60 else "stalled"
     return {
-        "state": "active" if ago <= 60 else "stalled",
+        "state": state,
         "last_activity": datetime.fromtimestamp(ts).isoformat(),
         "seconds_ago": ago,
         "symbol": symbol,
+        "phase": waiting,
     }
 
 
@@ -407,7 +423,9 @@ class DhanClient:
 
             # Wait for user confirmation that this phase's file was downloaded
             request_phase_confirm(phase_key)
+            set_waiting_phase(phase_key)
             wait_for_phase_confirmation(phase_key)
+            set_waiting_phase(None)
 
             # Update state
             self._update_download_state(phase_index, len(downloaded_symbols), total_symbols)
@@ -482,7 +500,9 @@ class DhanClient:
 
             # Wait for user confirmation that this phase's file was downloaded
             request_phase_confirm(phase_key)
+            set_waiting_phase(phase_key)
             wait_for_phase_confirmation(phase_key)
+            set_waiting_phase(None)
 
             self._update_download_state(f"expiry_{phase_index}", len(downloaded_symbols), total_symbols)
 

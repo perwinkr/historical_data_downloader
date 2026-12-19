@@ -213,6 +213,11 @@
             animation: heartbeat-pulse 1s ease-in-out infinite;
         }
 
+        .heartbeat-dot.waiting {
+            background: var(--warning);
+            animation: heartbeat-pulse 1.5s ease-in-out infinite;
+        }
+
         .heartbeat-dot.stalled { background: var(--danger); }
 
         @keyframes heartbeat-pulse {
@@ -338,6 +343,8 @@
                 hbDot.className = 'heartbeat-dot ' + (hb.state || 'idle');
                 if (hb.state === 'active') {
                     hbText.textContent = 'Active — ' + (hb.symbol || 'working') + ' (' + hb.seconds_ago + 's ago)';
+                } else if (hb.state === 'waiting') {
+                    hbText.textContent = 'Waiting for confirmation — ' + (hb.phase || 'phase');
                 } else if (hb.state === 'stalled') {
                     hbText.textContent = 'No activity for ' + hb.seconds_ago + 's';
                 } else {

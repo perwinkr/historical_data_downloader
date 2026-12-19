@@ -253,7 +253,7 @@ def status():
     state = client.get_download_state()
     running = DOWNLOAD_RUNNING and download_thread is not None and download_thread.is_alive()
     state["running"] = running
-    state["heartbeat"] = get_heartbeat()
+    state["heartbeat"] = get_heartbeat(running)
     state["date_progress"] = get_date_progress(state)
     phases = list_phase_files()
     phase_names = [p[1] for p in phases]
