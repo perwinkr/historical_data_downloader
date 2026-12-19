@@ -201,7 +201,7 @@ def start_download_route():
         return jsonify({
             "status": "error",
             "error": f"Dhan access token is invalid ({token_message}). Generate a fresh token first.",
-        }), 401
+        }), 400
 
     # Validate that symbols are configured before starting the download
     try:
