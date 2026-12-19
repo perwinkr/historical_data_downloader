@@ -194,6 +194,15 @@ def start_download_route():
     init_client()
     set_stop_requested(False)
 
+    # Refuse to start with an invalid token: otherwise every symbol request
+    # would fail and fill phase files with errors.
+    token_valid, token_message = client.verify_access_token()
+    if not token_valid:
+        return jsonify({
+            "status": "error",
+            "error": f"Dhan access token is invalid ({token_message}). Generate a fresh token first.",
+        }), 401
+
     # Validate that symbols are configured before starting the download
     try:
         symbols = client._symbols_or_default(None)

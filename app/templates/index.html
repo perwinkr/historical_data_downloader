@@ -398,7 +398,7 @@
                 if (data.status === 'started') {
                     showAlert('success', 'Download started. It will proceed in the background.');
                 } else {
-                    showAlert('error', data.status === 'already_running' ? 'Download already running.' : 'Failed to start download');
+                    showAlert('error', data.status === 'already_running' ? 'Download already running.' : (data.error || 'Failed to start download'));
                 }
             } catch (err) {
                 showAlert('error', 'Failed to start download');

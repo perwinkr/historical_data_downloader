@@ -13,6 +13,9 @@ DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR", "./data")
 PHASE_SIZE_MB = int(os.getenv("PHASE_SIZE_MB", "100"))
 MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "2"))
 
+# Small pause between Dhan API calls to stay within rate limits
+REQUEST_DELAY = float(os.getenv("DHAN_REQUEST_DELAY", "0.25"))
+
 EQUITY_DIR = os.path.join(DOWNLOAD_DIR, "equity")
 EXPIRY_DIR = os.path.join(DOWNLOAD_DIR, "expiry")
 PHASES_DIR = os.path.join(DOWNLOAD_DIR, "phases")

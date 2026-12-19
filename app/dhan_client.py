@@ -1,14 +1,21 @@
 import os
+import csv
 import json
+import time
 import logging
 import requests
 import math
 import threading
 import config
-from datetime import datetime
+from datetime import datetime, timedelta
 from datetime import date
 
 logger = logging.getLogger(__name__)
+
+# Scrip master (symbol -> security ID) cache
+_security_map_cache = None
+_security_map_ts = 0
+SECURITY_MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
 
 # Global stop flag so the download loops can be interrupted via /api/stop-download
 _stop_requested = False
@@ -28,6 +35,10 @@ def is_stop_requested():
 # Phase-confirmation registry: key -> threading.Event
 _phase_confirm_events = {}
 
+# Reentrant lock protecting download_state.json (read/modify/write from the
+# download thread and from HTTP request threads).
+_state_lock = threading.RLock()
+
 
 def request_phase_confirm(phase_key):
     """Register a phase for download confirmation and ensure its event exists."""
@@ -42,11 +53,14 @@ def confirm_phase_download(phase_key):
     if event is not None:
         event.set()
     state_path = os.path.join(config.PHASES_DIR, "download_state.json")
-    if os.path.exists(state_path):
-        try:
-            with open(state_path, "r") as f:
-                state = json.load(f)
-        except Exception:
+    with _state_lock:
+        if os.path.exists(state_path):
+            try:
+                with open(state_path, "r") as f:
+                    state = json.load(f)
+            except Exception:
+                state = {}
+        else:
             state = {}
         confirmed = state.setdefault("confirmed", [])
         if phase_key not in confirmed:
@@ -149,9 +163,11 @@ class DhanClient:
             message = result.get("errorMessage") or result.get("remarks") or str(result)
             raise RuntimeError(f"Dhan rejected the PIN/TOTP: {message}")
 
-        token = result.get("accessToken") or result.get("access_token")
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        token = (result.get("accessToken") or result.get("access_token")
+                 or data.get("accessToken") or data.get("access_token"))
         if not token:
-            raise RuntimeError("Dhan did not return an access token")
+            raise RuntimeError(f"Dhan did not return an access token: {str(result)[:200]}")
 
         self.access_token = token
         self.session.headers.update({
@@ -175,38 +191,112 @@ class DhanClient:
             message = response.text[:200]
         return False, str(message)
 
-    def get_equity_symbols(self):
-        """Get list of all equity stock symbols.
-        NOTE: Placeholder — implement based on Dhan API documentation.
+    @staticmethod
+    def _check_api_result(result):
+        """Raise if Dhan returned a failure status with HTTP 200."""
+        if isinstance(result, dict) and str(result.get("status", "")).lower() == "failure":
+            remarks = result.get("remarks") or {}
+            detail = remarks.get("error_message") if isinstance(remarks, dict) else remarks
+            raise RuntimeError(f"Dhan API error: {detail or remarks}")
+
+    def _security_map(self):
+        """Return {trading symbol: security ID} for NSE_EQ equities.
+
+        Dhan publishes the scrip master as a public CSV. It is cached on disk
+        for a day so the app does not download it on every request.
         """
-        raise NotImplementedError("Implement get_equity_symbols based on Dhan API docs")
+        global _security_map_cache, _security_map_ts
+        if _security_map_cache is not None and time.time() - _security_map_ts < 86400:
+            return _security_map_cache
+
+        path = os.path.join(os.path.dirname(os.path.abspath(config.__file__)),
+                            "data", "security_master.csv")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if not os.path.exists(path) or time.time() - os.path.getmtime(path) > 86400:
+            response = requests.get(SECURITY_MASTER_URL, timeout=60)
+            response.raise_for_status()
+            with open(path, "wb") as f:
+                f.write(response.content)
+
+        mapping = {}
+        with open(path, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                if (row.get("SEM_EXM_EXCH_ID") == "NSE"
+                        and row.get("SEM_SEGMENT") == "E"
+                        and row.get("SEM_INSTRUMENT_NAME") == "EQUITY"
+                        and row.get("SEM_SERIES") == "EQ"):
+                    symbol = (row.get("SEM_TRADING_SYMBOL") or "").strip()
+                    security_id = (row.get("SEM_SMST_SECURITY_ID") or "").strip()
+                    # Exclude exchange test scrips (e.g. 101NSETEST).
+                    if (symbol and security_id and "TEST" not in symbol
+                            and symbol not in mapping):
+                        mapping[symbol] = security_id
+
+        _security_map_cache = mapping
+        _security_map_ts = time.time()
+        logger.info(f"Loaded {len(mapping)} NSE_EQ symbols from scrip master")
+        return mapping
+
+    def _security_id(self, symbol):
+        mapping = self._security_map()
+        if symbol not in mapping:
+            raise ValueError(f"No NSE_EQ security ID found for symbol '{symbol}'")
+        return mapping[symbol]
+
+    def get_equity_symbols(self):
+        """All configured symbols, or every NSE_EQ symbol from the scrip master."""
+        if config.EQUITY_SYMBOLS:
+            return config.EQUITY_SYMBOLS
+        return sorted(self._security_map().keys())
 
     def download_historical_data(self, symbol, from_date, to_date, timeframe="1minute"):
-        """Download historical OHLC data for a symbol.
-        NOTE: Placeholder — implement based on Dhan API documentation.
-        """
-        endpoint = "/v1/historical"
-        params = {
-            "symbol": symbol,
-            "date_from": from_date,
-            "date_to": to_date,
-            "timeframe": timeframe,
+        """Download daily OHLC candles for a symbol over the given date range."""
+        payload = {
+            "securityId": self._security_id(symbol),
+            "exchangeSegment": "NSE_EQ",
+            "instrument": "EQUITY",
+            "expiryCode": 0,
+            "oi": False,
+            "fromDate": from_date,
+            "toDate": to_date,
+            "dhanClientId": self.client_id,
         }
-        result = self._request("GET", endpoint, params=params)
-        return result
+        try:
+            result = self._request("POST", "/charts/historical", json=payload)
+            self._check_api_result(result)
+            return result
+        finally:
+            # Applies to failures too, so a bad token cannot burn through all
+            # symbols in a few seconds.
+            time.sleep(config.REQUEST_DELAY)
 
     def download_rolling_expiry_data(self, symbol, expiry_date, timeframe="1minute"):
-        """Download rolling expiry data for a symbol.
-        NOTE: Placeholder — implement based on Dhan API documentation.
+        """Download 1-minute rolling expired-options candles for the 5-year range.
+
+        Uses Dhan's /charts/rollingoption API. The underlying equity's security
+        ID is used with the weekly ATM CALL option chain. If Dhan rejects the
+        requested range for a symbol, the error is recorded in that phase file.
         """
-        endpoint = "/v1/rolling-expiry"
-        params = {
-            "symbol": symbol,
-            "expiry_date": expiry_date,
-            "timeframe": timeframe,
+        payload = {
+            "securityId": self._security_id(symbol),
+            "exchangeSegment": "NSE_FNO",
+            "instrument": "OPTSTK",
+            "expiryFlag": "WEEK",
+            "expiryCode": 0,
+            "strike": "ATM",
+            "drvOptionType": "CALL",
+            "requiredData": ["open", "high", "low", "close", "volume", "oi", "spot"],
+            "fromDate": config.START_DATE,
+            "toDate": config.END_DATE,
+            "interval": 1,
+            "dhanClientId": self.client_id,
         }
-        result = self._request("GET", endpoint, params=params)
-        return result
+        try:
+            result = self._request("POST", "/charts/rollingoption", json=payload)
+            self._check_api_result(result)
+            return result
+        finally:
+            time.sleep(config.REQUEST_DELAY)
 
     def _symbols_or_default(self, symbols):
         """Resolve symbol list: explicit, config, or error."""
@@ -229,15 +319,22 @@ class DhanClient:
 
         phase_index = 0
         downloaded_symbols = []
+        confirmed = set(self.get_download_state().get("confirmed") or [])
 
         # Process in chunks/phases
-        phase_size = 50
+        phase_size = EQUITY_PHASE_SIZE
 
         for i in range(0, total_symbols, phase_size):
             if is_stop_requested():
                 break
             phase_symbols = symbols[i:i + phase_size]
             phase_index += 1
+
+            phase_key = f"equity_{phase_index}"
+            if phase_key in confirmed:
+                logger.info(f"Skipping already confirmed {phase_key}")
+                downloaded_symbols.extend(phase_symbols)
+                continue
 
             phase_data = []
             for idx, symbol in enumerate(phase_symbols):
@@ -268,7 +365,6 @@ class DhanClient:
                 json.dump(phase_data, f, default=str)
 
             # Wait for user confirmation that this phase's file was downloaded
-            phase_key = f"equity_{phase_index}"
             request_phase_confirm(phase_key)
             wait_for_phase_confirmation(phase_key)
 
@@ -297,14 +393,21 @@ class DhanClient:
 
         phase_index = 0
         downloaded_symbols = []
+        confirmed = set(self.get_download_state().get("confirmed") or [])
 
-        phase_size = 30
+        phase_size = EXPIRY_PHASE_SIZE
 
         for i in range(0, total_symbols, phase_size):
             if is_stop_requested():
                 break
             phase_symbols = symbols[i:i + phase_size]
             phase_index += 1
+
+            phase_key = f"expiry_{phase_index}"
+            if phase_key in confirmed:
+                logger.info(f"Skipping already confirmed {phase_key}")
+                downloaded_symbols.extend(phase_symbols)
+                continue
 
             phase_data = []
             for idx, symbol in enumerate(phase_symbols):
@@ -335,7 +438,6 @@ class DhanClient:
                 json.dump(phase_data, f, default=str)
 
             # Wait for user confirmation that this phase's file was downloaded
-            phase_key = f"expiry_{phase_index}"
             request_phase_confirm(phase_key)
             wait_for_phase_confirmation(phase_key)
 
@@ -354,27 +456,37 @@ class DhanClient:
         return len(downloaded_symbols)
 
     def _update_download_state(self, phase_number, downloaded_count, total_count, running=False):
-        """Persist download state for phase-based linking."""
+        """Persist download state, preserving the confirmed-phase list."""
         state_path = os.path.join(config.PHASES_DIR, "download_state.json")
-        try:
-            current = self.get_download_state()
-        except Exception:
-            current = {"current_phase": 0, "downloaded_count": 0, "total_count": 0}
-        state = {
-            "current_phase": phase_number if isinstance(phase_number, int) else int(phase_number.split("_")[-1]) if "_" in str(phase_number) else 0,
-            "downloaded_count": downloaded_count,
-            "total_count": total_count,
-            "timestamp": datetime.now().isoformat(),
-            "running": running,
-        }
-        os.makedirs(config.PHASES_DIR, exist_ok=True)
-        with open(state_path, "w") as f:
-            json.dump(state, f, default=str)
+        with _state_lock:
+            try:
+                current = self.get_download_state()
+            except Exception:
+                current = {}
+            # Copy the existing state so "confirmed" and other fields survive.
+            state = dict(current)
+            state.update({
+                "current_phase": phase_number if isinstance(phase_number, int)
+                else int(phase_number.split("_")[-1]) if "_" in str(phase_number) else 0,
+                "downloaded_count": downloaded_count,
+                "total_count": total_count,
+                "timestamp": datetime.now().isoformat(),
+                "running": running,
+            })
+            state.setdefault("confirmed", [])
+            os.makedirs(config.PHASES_DIR, exist_ok=True)
+            with open(state_path, "w") as f:
+                json.dump(state, f, default=str)
 
     def get_download_state(self):
         """Get current download progress state."""
         state_path = os.path.join(config.PHASES_DIR, "download_state.json")
-        if os.path.exists(state_path):
-            with open(state_path, "r") as f:
-                return json.load(f)
-        return {"current_phase": 0, "downloaded_count": 0, "total_count": 0, "running": False}
+        with _state_lock:
+            if os.path.exists(state_path):
+                try:
+                    with open(state_path, "r") as f:
+                        return json.load(f)
+                except Exception:
+                    pass
+        return {"current_phase": 0, "downloaded_count": 0, "total_count": 0,
+                "confirmed": [], "running": False}
