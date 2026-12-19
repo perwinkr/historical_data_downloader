@@ -6,13 +6,13 @@ import math
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import pyotp
-from flask import Flask, send_file, jsonify, request, render_template, abort
+from flask import Flask, send_file, send_from_directory, jsonify, request, render_template, abort
 from config import (DHAN_CLIENT_ID, DHAN_CLIENT_SECRET, DHAN_ACCESS_TOKEN,
-                    DHAN_API_BASE_URL, DOWNLOAD_DIR, PHASES_DIR, EQUITY_DIR,
-                    EXPIRY_DIR, START_DATE, END_DATE)
+                    DHAN_API_BASE_URL, DOWNLOAD_DIR, PHASES_DIR, INTERNAL_DIR,
+                    EXPORTS_DIR, EQUITY_DIR, EXPIRY_DIR, START_DATE, END_DATE)
 from dhan_client import (DhanClient, set_stop_requested, is_stop_requested,
                          confirm_phase_download, save_access_token, save_env_values,
-                         reset_heartbeat, get_heartbeat,
+                         reset_heartbeat, get_heartbeat, build_download_exports,
                          EQUITY_PHASE_SIZE, EXPIRY_PHASE_SIZE)
 
 app = Flask(__name__)
@@ -230,24 +230,36 @@ def _ensure_background_scheduler():
     ensure_token_scheduler()
 
 
-def list_phase_files():
-    """Return sorted list of phase files (equity then expiry)."""
-    phases = []
-    if os.path.exists(PHASES_DIR):
-        for f in os.listdir(PHASES_DIR):
-            if f.startswith("phase_") and f.endswith(".csv"):
-                phases.append(("equity", f))
-            elif f.startswith("expiry_phase_") and f.endswith(".csv"):
-                phases.append(("expiry", f))
-    phases.sort(key=lambda x: (x[0], _phase_sort_key(x[1])))
-    return phases
+def list_download_files():
+    """Return only completed, descriptive export files (never internal phases)."""
+    manifest_path = os.path.join(EXPORTS_DIR, "download_manifest.json")
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            entries = json.load(f)
+    except (OSError, ValueError):
+        return []
+    available = []
+    for item in entries:
+        filename = item.get("filename", "")
+        if not filename or os.path.basename(filename) != filename:
+            continue
+        path = os.path.join(EXPORTS_DIR, filename)
+        if os.path.isfile(path):
+            entry = dict(item)
+            entry["size_bytes"] = os.path.getsize(path)
+            available.append(entry)
+    return sorted(available, key=lambda item: item.get("filename", ""))
 
 
-def _phase_sort_key(name):
-    """Extract phase number from a phase filename for sorting."""
-    stem = name.rsplit(".", 1)[0]
-    digits = "".join(ch for ch in stem.split("_")[-1] if ch.isdigit())
-    return int(digits) if digits else 0
+def _export_internal_phases(kind, filename_prefix):
+    paths = []
+    if os.path.isdir(INTERNAL_DIR):
+        paths = [
+            os.path.join(INTERNAL_DIR, name)
+            for name in os.listdir(INTERNAL_DIR)
+            if name.startswith(filename_prefix) and name.endswith(".csv")
+        ]
+    return build_download_exports(kind, paths, EXPORTS_DIR)
 
 
 def get_date_progress(state):
@@ -262,11 +274,9 @@ def get_date_progress(state):
     completed = set(state.get("completed_phases") or [])
     completed.update(state.get("confirmed") or [])
     completed_count = len(completed)
-    # Total phases: equity phases (50 symbols each) + expiry phases (30 symbols each)
+    # Current enabled datasets: 5-year daily equity + recent 1-minute equity.
     if total > 0:
-        equity_phases = math.ceil(total / EQUITY_PHASE_SIZE)
-        expiry_phases = math.ceil(total / EXPIRY_PHASE_SIZE)
-        total_phases = equity_phases + expiry_phases
+        total_phases = 2 * math.ceil(total / EQUITY_PHASE_SIZE)
     else:
         total_phases = 0
     if total_phases > 0:
@@ -291,36 +301,20 @@ def index():
     """Main UI showing download status, controls, and phase download links."""
     init_client()
     state = client.get_download_state()
-    phases = list_phase_files()
-    return render_template("index.html", phases=phases, state=state,
+    downloads = list_download_files()
+    return render_template("index.html", download_files=downloads, state=state,
                            date_progress=get_date_progress(state))
 
 
-@app.route("/download/equity/phase/<int:phase_num>")
-def download_equity_phase(phase_num):
-    """Download a specific phase of equity data as a CSV file."""
-    phase_file = os.path.join(PHASES_DIR, f"phase_{phase_num}.csv")
-    if not os.path.exists(phase_file):
-        abort(404, description="Phase not found")
-    return send_file(
-        phase_file,
-        as_attachment=True,
-        mimetype="text/csv",
-        download_name=f"equity_phase_{phase_num}.csv",
-    )
-
-
-@app.route("/download/expiry/phase/<int:phase_num>")
-def download_expiry_phase(phase_num):
-    """Download a specific phase of rolling expiry data as a CSV file."""
-    phase_file = os.path.join(PHASES_DIR, f"expiry_phase_{phase_num}.csv")
-    if not os.path.exists(phase_file):
-        abort(404, description="Expiry phase not found")
-    return send_file(
-        phase_file,
-        as_attachment=True,
-        mimetype="text/csv",
-        download_name=f"expiry_phase_{phase_num}.csv",
+@app.route("/download/files/<path:filename>")
+def download_data_file(filename):
+    """Serve only manifest-listed, completed export CSVs."""
+    if os.path.basename(filename) != filename or not filename.endswith(".csv"):
+        abort(404)
+    if not any(item.get("filename") == filename for item in list_download_files()):
+        abort(404, description="Download file not found")
+    return send_from_directory(
+        EXPORTS_DIR, filename, as_attachment=True, mimetype="text/csv"
     )
 
 
@@ -418,21 +412,33 @@ def token_status_route():
     return jsonify({"valid": valid, "message": message})
 
 
-def _download_loop(progress_callback):
-    """Run continuously through remaining phases until stopped or complete."""
+def _download_loop(progress_callback, symbols):
+    """Run the supported daily and recent-minute equity datasets continuously."""
     global DOWNLOAD_RUNNING
+    daily_exports = []
+    intraday_exports = []
     try:
-        client.download_5year_equity_1min(progress_callback=progress_callback)
+        client.download_5year_equity_daily(symbols=symbols, progress_callback=progress_callback)
         if not is_stop_requested():
-            client.download_5year_rolling_expiry(progress_callback=progress_callback)
+            daily_exports = _export_internal_phases("equity_daily", "phase_")
+        if not is_stop_requested():
+            client.download_recent_equity_1min(symbols=symbols, progress_callback=progress_callback)
+        if not is_stop_requested():
+            intraday_exports = _export_internal_phases("equity_1m", "intraday_w")
         stopped = is_stop_requested()
         current = client.get_download_state()
+        exports_present = daily_exports + intraday_exports or list_download_files()
         client._update_download_state(
             current.get("current_phase", 0),
             current.get("downloaded_count", 0),
             current.get("total_count", 0),
             running=False,
-            run_status="stopped" if stopped else "complete",
+            run_status="stopped" if stopped else "complete_with_oi_unavailable",
+            dataset_status={
+                "equity_daily": "available" if any(x.get("kind") == "equity_daily" for x in exports_present) else "pending_resume" if stopped else "no_data",
+                "equity_1m": "available" if any(x.get("kind") == "equity_1m" for x in exports_present) else "pending_resume" if stopped else "no_data",
+                "rolling_options_1m_oi": "not_downloaded_api_request_unvalidated",
+            },
             current_symbol=None,
             last_error=None,
         )
@@ -501,7 +507,7 @@ def start_download_route():
     )
     DOWNLOAD_RUNNING = True
     download_thread = threading.Thread(
-        target=_download_loop, args=(progress_callback,), daemon=True
+        target=_download_loop, args=(progress_callback, symbols), daemon=True
     )
     download_thread.start()
 
@@ -527,9 +533,8 @@ def status():
     state["stop_requested"] = is_stop_requested() and running
     state["heartbeat"] = get_heartbeat(running)
     state["date_progress"] = get_date_progress(state)
-    phases = list_phase_files()
-    phase_names = [p[1] for p in phases]
-    return jsonify({"state": state, "phases": phase_names})
+    downloads = list_download_files()
+    return jsonify({"state": state, "downloads": downloads})
 
 
 if __name__ == "__main__":
@@ -537,6 +542,8 @@ if __name__ == "__main__":
     os.makedirs(EQUITY_DIR, exist_ok=True)
     os.makedirs(EXPIRY_DIR, exist_ok=True)
     os.makedirs(PHASES_DIR, exist_ok=True)
+    os.makedirs(INTERNAL_DIR, exist_ok=True)
+    os.makedirs(EXPORTS_DIR, exist_ok=True)
 
     init_client()
     app.run(host="0.0.0.0", port=5000, debug=False)

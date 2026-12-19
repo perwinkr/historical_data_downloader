@@ -19,6 +19,10 @@ REQUEST_DELAY = float(os.getenv("DHAN_REQUEST_DELAY", "0.25"))
 EQUITY_DIR = os.path.join(DOWNLOAD_DIR, "equity")
 EXPIRY_DIR = os.path.join(DOWNLOAD_DIR, "expiry")
 PHASES_DIR = os.path.join(DOWNLOAD_DIR, "phases")
+INTERNAL_DIR = os.path.join(DOWNLOAD_DIR, "internal")
+EXPORTS_DIR = os.path.join(DOWNLOAD_DIR, "exports")
+EXPORT_TARGET_MB = int(os.getenv("EXPORT_TARGET_MB", "300"))
+EXPORT_MAX_MB = int(os.getenv("EXPORT_MAX_MB", "500"))
 
 # Date range: last 5 years
 END_DATE = datetime.now().strftime("%Y-%m-%d")

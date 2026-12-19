@@ -314,6 +314,7 @@
         </div>
         
         <div class="section-title">Downloadable Data (CSV)</div>
+        <div id="dataset-status" class="phase-status" style="margin-bottom: 10px;"></div>
         <div class="phase-list" id="phase-list">
             <!-- Phases loaded dynamically -->
         </div>
@@ -390,48 +391,43 @@
                     document.getElementById('date-details').textContent = 'Total period: ' + dp.total_days + ' days (' + dp.start_date + ' to ' + dp.end_date + '). Downloaded: ' + (dp.downloaded_days || 0) + ' days (' + (dp.downloaded_percent || 0) + '%). Remaining: ' + (dp.remaining_days || 0) + ' days (' + (dp.remaining_percent || 0) + '%).';
                 }
                 
-                // Phase list with download links and confirm buttons
+                // Download links are completed size-bounded artifacts, not internal phases.
                 const phaseList = document.getElementById('phase-list');
                 phaseList.innerHTML = '';
-                
-                allPhases = data.phases || [];
-                
-                allPhases.forEach(phase => {
-                    const isExpiry = phase.startsWith('expiry_');
-                    const phaseNum = phase.split('_').pop().replace('.csv', '');
-
-                    // Show the downloaded date range instead of an internal phase number.
-                    const range = dp ? dp.start_date + ' to ' + dp.end_date : '5-year range';
-                    const typeLabel = isExpiry ? 'Rolling expiry' : 'Equity';
-                    const status = range;
-                    
-                    // Determine if this phase is already confirmed by the user
-                    const confirmed = state.confirmed && state.confirmed.includes(phase);
-                    const confirmedClass = confirmed ? 'phase-confirmed' : '';
-                    
-                    // Build the action buttons
-                    let actionHtml = '';
-                    if (confirmed) {
-                        actionHtml = `<span class="phase-status">✓ Confirmed</span>`;
-                    } else {
-                        actionHtml = `
-                            <a href="download/${isExpiry ? 'expiry' : 'equity'}/phase/${phaseNum}" class="download-link" download>Download CSV</a>
-                            <button class="btn btn-sm btn-success confirm-phase-btn" data-phase="${phaseNum}" data-kind="${isExpiry ? 'expiry' : 'equity'}">Mark downloaded (optional)</button>
-                        `;
-                    }
-                    
+                allPhases = data.downloads || [];
+                if (!allPhases.length) {
+                    const empty = document.createElement('div');
+                    empty.className = 'phase-item phase-status';
+                    empty.textContent = 'No completed export files yet.';
+                    phaseList.appendChild(empty);
+                }
+                allPhases.forEach(file => {
                     const item = document.createElement('div');
-                    item.className = 'phase-item ' + confirmedClass;
-                    
-                    item.innerHTML = `
-                        <div>
-                            <span class="phase-number">${status}</span>
-                            <div class="phase-status">${typeLabel} · CSV · ${downloadedSymbols} / ${totalSymbols} symbols downloaded</div>
-                        </div>
-                        <div>${actionHtml}</div>
-                    `;
+                    item.className = 'phase-item';
+                    const details = document.createElement('div');
+                    const name = document.createElement('div');
+                    name.className = 'phase-number';
+                    name.textContent = file.filename;
+                    const sizeMb = (Number(file.size_bytes || 0) / 1000000).toFixed(1);
+                    const columns = (file.columns || []).join(', ');
+                    const info = document.createElement('div');
+                    info.className = 'phase-status';
+                    info.textContent = `${file.dataset} · ${file.timeframe} · ${file.coverage_start} to ${file.coverage_end} · ${sizeMb} MB · ${file.rows} rows · ${columns}`;
+                    details.append(name, info);
+                    const link = document.createElement('a');
+                    link.href = 'download/files/' + encodeURIComponent(file.filename);
+                    link.className = 'download-link';
+                    link.textContent = 'Download CSV';
+                    link.setAttribute('download', file.filename);
+                    item.append(details, link);
                     phaseList.appendChild(item);
                 });
+
+                const datasetStatus = state.dataset_status || {};
+                const oiStatus = datasetStatus.rolling_options_1m_oi || 'not_validated';
+                document.getElementById('dataset-status').textContent =
+                    'Rolling-option OI: ' + oiStatus.replaceAll('_', ' ') +
+                    '. OI exports are withheld until Dhan returns valid data.';
                 
                 // Button states
                 const startBtn = document.getElementById('start-btn');
@@ -615,25 +611,6 @@
         document.getElementById('check-token-btn').addEventListener('click', checkToken);
         document.getElementById('configure-token-automation-btn').addEventListener('click', configureTokenAutomation);
 
-        // Confirm-phase buttons via event delegation
-        document.getElementById('phase-list').addEventListener('click', async function (e) {
-            const btn = e.target.closest('.confirm-phase-btn');
-            if (!btn) return;
-            const phaseNum = btn.getAttribute('data-phase');
-            const kind = btn.getAttribute('data-kind');
-            try {
-                const response = await fetch('api/confirm-phase/' + kind + '/' + phaseNum, { method: 'POST' });
-                const data = await response.json();
-                if (data.status === 'confirmed') {
-                    showAlert('success', 'Download confirmed — continuing.');
-                } else {
-                    showAlert('error', 'Failed to confirm phase.');
-                }
-            } catch (err) {
-                showAlert('error', 'Failed to confirm phase.');
-            }
-            await loadStatus();
-        });
     </script>
 </body>
 </html>

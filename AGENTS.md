@@ -3,22 +3,22 @@
 Project: Dhan Historical Data Downloader (Python/Flask)
 
 ## Overview
-A Flask application that downloads Dhan market data continuously in phases and exposes each completed phase as a downloadable CSV link (labelled by the covered date range, not by phase number). It automatically advances between phases, checkpoints each completed symbol, and resumes from that checkpoint after Stop/Start. A background scheduler generates and verifies a fresh Dhan token daily at 11:00 PM Asia/Kolkata. The app runs on an Ubuntu VPS behind nginx with HTTPS and HTTP Basic Auth.
+A Flask application that downloads Dhan market data continuously and exposes completed, size-bounded CSV exports. Export filenames state the data format and covered date range, not phase numbers. It automatically advances between phases, checkpoints each completed symbol, and resumes from that checkpoint after Stop/Start. A background scheduler generates and verifies a fresh Dhan token daily at 11:00 PM Asia/Kolkata. The app runs on an Ubuntu VPS behind nginx with HTTPS and HTTP Basic Auth.
 
 ### Target vs. API reality (fit assessment)
-The original target was "5 years of 1-minute data for all equity stocks + 5 years of rolling expiry data". Dhan's public API does not serve 5 years of 1-minute equity candles:
+The original target was "5 years of 1-minute data for all equity stocks + 5 years of rolling expiry data". Dhan's documented five-year equity endpoint is daily; its 1-minute endpoint accepts up to 90 days per request:
 - `/v2/charts/historical` — daily candles, up to 5 years (used for the equity phases).
-- `/v2/charts/intraday` — 1-minute candles, **last 5 trading days only**.
+- `/v2/charts/intraday` — 1-minute candles. A direct five-year request is rejected by Dhan with `Data for Intraday Charts can be fetched for 90 days at a time`; the downloader therefore splits its five-year 1-minute request into consecutive 90-day windows.
 - `/v2/charts/rollingoption` — rolling expired-options candles (used for expiry phases, 1-minute interval over the configured 5-year window; Dhan may cap the range per symbol).
 
-The implementation uses automatic phase progression and resumable symbol checkpoints, but uses daily candles for the 5-year equity leg. It cannot literally deliver 5-year 1-minute equity history from this API.
+The implementation attempts five-year 1-minute equity coverage by splitting the range into 90-day API windows, and also keeps the documented five-year daily endpoint as a separate dataset. Rolling-option OI is not downloaded until its API request is validated. Only descriptive, completed CSV exports are published to users; internal phase/checkpoint files are hidden.
 
 ## Repository layout
 - `app/`
-  - `app.py` — Flask routes: `/`, `/api/status`, `/api/start-download`, `/api/stop-download`, `/api/confirm-phase/<kind>/<n>`, `/api/generate-token`, `/api/token-automation`, `/api/token-status`, `/download/equity/phase/<n>`, `/download/expiry/phase/<n>`
+  - `app.py` — Flask routes: `/`, `/api/status`, `/api/start-download`, `/api/stop-download`, `/api/generate-token`, `/api/token-automation`, `/api/token-status`, `/download/files/<filename>`
   - `config.py` — env loading, 5-year date range, directories, `REQUEST_DELAY`
   - `dhan_client.py` — `DhanClient` class, Dhan API calls, scrip-master symbol map, resumable phase loops, stop flag, and persisted state
-  - `templates/index.html` — UI: status, daily token automation setup/status, manual token fallback, Start/Stop/Resume, date progress, and phase CSV links
+  - `templates/index.html` — UI: status, daily token automation setup/status, manual token fallback, Start/Stop/Resume, date progress, and descriptive export links
   - `gunicorn.conf.py`, `requirements.txt`
 - `deploy.sh` — Ubuntu VPS deployment (venv, systemd, ufw)
 - `Dockerfile` — containerized deployment
@@ -28,9 +28,10 @@ The implementation uses automatic phase progression and resumable symbol checkpo
 - **`DhanClient`** (`dhan_client.py`) — single class. Owns a `requests.Session` with Dhan headers (`access-token`, `client-id`), client credentials, base URL, and methods:
   - Token: `generate_access_token(pin, totp)`, `verify_access_token()`
   - Symbols: `_security_map()`, `_security_id(symbol)`, `get_equity_symbols()`, `_symbols_or_default()`
-  - Data: `download_historical_data()`, `download_rolling_expiry_data()`
-  - Orchestration: `download_5year_equity_1min()`, `download_5year_rolling_expiry()`, `_download_phased()`
-  - State: `_update_download_state()`, `get_download_state()`; per-symbol JSONL checkpoints are loaded/appended with `load_phase_checkpoint()` / `append_phase_checkpoint()`
+  - Data: `download_historical_data()`, `download_intraday_data()`, `download_rolling_expiry_data()`
+  - Orchestration: `download_5year_equity_daily()`, `download_recent_equity_1min()` (21 90-day windows), `download_5year_rolling_expiry()`, `_download_phased()`
+  - Exports: `build_download_exports()` merges completed phases into 200–500 MB descriptive CSVs and writes a manifest.
+  - State: `_update_download_state()`, `get_download_state()`; per-symbol JSONL checkpoints use `load_phase_checkpoint()` / `append_phase_checkpoint()`
   - Helper: `_check_api_result()`, `_request()`, static `_check_api_result()`
 
 ## Instance / process model
@@ -48,13 +49,11 @@ The implementation uses automatic phase progression and resumable symbol checkpo
 - `GET /api/token-status` — calls `/v2/profile` → `{valid, message}`.
 - `POST /api/start-download` — verifies token, resolves symbols, starts/resumes background thread; returns `400` for an invalid token.
 - `POST /api/stop-download` — sets global stop flag; the in-flight API call is allowed to finish/checkpoint, then the thread exits.
-- `POST /api/confirm-phase/<kind>/<n>` — optional bookkeeping only; no longer gates progression.
-- `GET /api/status` — returns state + phase list + `date_progress` and heartbeat (`state`: idle/active/stalled; `last_activity`, `seconds_ago`, current symbol).
-- `GET /download/<kind>/phase/<n>` — streams the phase CSV file (`text/csv`).
-- Phase key format: `equity_<n>` / `expiry_<n>`.
+- `GET /api/status` — returns state + published download metadata + `date_progress` and heartbeat.
+- `GET /download/files/<filename>` — serves only manifest-listed export CSVs (`text/csv`).
 
 ## Event model
-- **Confirm endpoint**: retained for compatibility/bookkeeping; confirmation no longer pauses the download loop.
+- **Confirm endpoint**: removed; phase confirmation no longer gates progression.
 - **Stop event**: module-global `_stop_requested` boolean with `set_stop_requested()` / `is_stop_requested()`; checked between symbol calls and before phase finalization.
 - **HTTP events**: Flask request threads update state; the single-worker model makes those changes visible to the download and scheduler threads.
 - **Token scheduler**: one daemon thread waits for 23:00 Asia/Kolkata, creates a current TOTP from the stored seed, verifies the issued token, then persists it and changes live session headers under `_auth_lock`.
@@ -65,8 +64,9 @@ The implementation uses automatic phase progression and resumable symbol checkpo
 - **Persisted**:
   - `app/.env` — credentials and `DHAN_API_BASE_URL=https://api.dhan.co/v2`; token written atomically via `save_access_token()`.
   - `app/data/phases/download_state.json` — current category/phase/symbol, counts, timestamp, run status, `completed_phases[]`, and optional `confirmed[]` bookkeeping.
-  - `app/data/phases/{equity_N,expiry_N}.checkpoint.jsonl` — append-only per-symbol results, flushed/fsynced after each API result; errors are retried on resume, successes are skipped.
-  - `app/data/phases/phase_N.csv` / `expiry_phase_N.csv` — completed phase rows (`symbol`, readable `date`, `open`, `high`, `low`, `close`, `volume`, `timestamp`); serialized by `write_phase_csv()`.
+  - `app/data/internal/*.checkpoint.jsonl` — append-only per-symbol results, flushed/fsynced after each API result; errors are retried on resume, successes are skipped.
+  - `app/data/internal/phase_N.csv`, `intraday_wN_phase_N.csv`, `expiry_phase_N.csv` — internal per-phase rows; not exposed for download.
+  - `app/data/exports/<DATASET>_<START>_<END>_partNNN.csv` — user-facing CSVs with readable `date` and OHLCV/OI columns. `download_manifest.json` records format, timeframe, coverage, rows, and file sizes.
   - `app/data/phases/token_scheduler_state.json` — last scheduled attempt date/result only; no secrets.
   - `app/data/security_master.csv` — cached Dhan scrip master (refreshed after 24 h).
 - **Concurrency control**: `_state_lock` guards atomic `download_state.json` updates; the single download thread owns each JSONL checkpoint. `DhanClient._auth_lock` prevents requests from racing token header rotation.
@@ -74,7 +74,7 @@ The implementation uses automatic phase progression and resumable symbol checkpo
 - **Rate limiting**: `DHAN_REQUEST_DELAY` (default 0.25 s) is applied in a `finally` block after every API call, including failures.
 
 ## Environment
-- `app/.env` (gitignored; chmod 0600 after UI updates): `DHAN_CLIENT_ID`, `DHAN_CLIENT_SECRET`, `DHAN_ACCESS_TOKEN`, `DHAN_AUTO_TOKEN_PIN`, `DHAN_TOTP_SECRET`, `DHAN_AUTO_TOKEN_ENABLED`, schedule settings, `DHAN_API_BASE_URL=https://api.dhan.co/v2`, `DOWNLOAD_DIR=./data`, `PHASE_SIZE_MB`, `MAX_CONCURRENT_DOWNLOADS`, `DHAN_REQUEST_DELAY`, optional `EQUITY_SYMBOLS` (empty = auto-detect all NSE_EQ 'EQ' series symbols from scrip master).
+- `app/.env` (gitignored; chmod 0600 after UI updates): `DHAN_CLIENT_ID`, `DHAN_CLIENT_SECRET`, `DHAN_ACCESS_TOKEN`, `DHAN_AUTO_TOKEN_PIN`, `DHAN_TOTP_SECRET`, `DHAN_AUTO_TOKEN_ENABLED`, schedule settings, `DHAN_API_BASE_URL=https://api.dhan.co/v2`, `DOWNLOAD_DIR=./data`, `PHASE_SIZE_MB`, `MAX_CONCURRENT_DOWNLOADS`, `DHAN_REQUEST_DELAY`, `EXPORT_TARGET_MB` (default 300), `EXPORT_MAX_MB` (default 500), optional `EQUITY_SYMBOLS` (empty = auto-detect all NSE_EQ 'EQ' series symbols from scrip master). `MAX_CONCURRENT_DOWNLOADS` must be an integer; a malformed value can break config loading and expose secret text in diagnostics—fix the line and rotate affected credentials if that occurs.
 - The PIN and Base32 TOTP seed are stored in the restricted `.env` because unattended daily generation requires them. The UI only submits them over HTTPS, never echoes them back, and code avoids logging auth request exception URLs. They are plaintext at rest protected by filesystem permissions, not encrypted; never commit or share the `.env` file.
 - The manual one-time token form accepts a current 6-digit TOTP code; that code is not persisted.
 
@@ -87,11 +87,11 @@ The implementation uses automatic phase progression and resumable symbol checkpo
 1. Configure automatic token generation in the UI with Dhan client ID, PIN, and the Base32 TOTP secret seed (not a current 6-digit code). The app verifies the generated token before storing credentials.
 2. The scheduler generates a fresh token daily at 23:00 Asia/Kolkata, verifies it against `/v2/profile`, and updates the live API session and `.env`.
 3. `POST /api/start-download` verifies the active token and starts the background download thread.
-4. Equity phases of 50 symbols produce 5-year daily candles in `phase_N.csv`; expiry phases of 30 symbols produce rolling-option data in `expiry_phase_N.csv`.
-5. The downloader automatically advances between completed CSV phases. Download links appear as files become available; marking a file downloaded is optional and does not pause progress.
-6. Each symbol result is appended and fsynced to its phase JSONL checkpoint. A graceful Stop waits for the current API call, saves the result, and exits.
-7. Start/Resume skips completed phases and successful symbols in an interrupted phase; failed symbols are retried. State survives application restarts.
-8. The task ends when all symbols/phases are complete or the user requests Stop.
+4. The 5-year daily equity dataset and the 5-year 1-minute equity dataset (21 consecutive 90-day windows) each process 50 symbols per internal phase. Rolling-option OI is queued only after its Dhan request is validated.
+5. Completed internal phases are merged into user-facing CSV exports named `<DATASET>_<START_DATE>_<END_DATE>_partNNN.csv`, e.g. `NSE_EQ_1MIN_OHLCV_2021-12-20_2026-12-18_part001.csv`; the filename states format/coverage, not phase numbers. `build_download_exports()` targets 300 MB and caps parts at 500 MB, with smaller final parts when necessary.
+6. Each symbol result is appended and fsynced to an internal JSONL checkpoint. A graceful Stop waits for the current API call, saves the result, and exits.
+7. Start/Resume skips complete datasets/phases and successful symbols in an interrupted phase; failed symbols are retried. Internal phases and checkpoints live under `data/internal/`; published CSVs and `download_manifest.json` live under `data/exports/`.
+8. The task ends when all enabled datasets are complete or the user requests Stop.
 
 ## Audit fixes applied
 - Correct Dhan auth headers (`access-token` + `client-id`) instead of Bearer.
