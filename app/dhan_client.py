@@ -2,6 +2,8 @@ import os
 import json
 import logging
 import requests
+import math
+import threading
 import config
 from datetime import datetime
 from datetime import date
@@ -21,6 +23,55 @@ def set_stop_requested(flag):
 def is_stop_requested():
     """Check whether a stop has been requested."""
     return _stop_requested
+
+
+# Phase-confirmation registry: key -> threading.Event
+_phase_confirm_events = {}
+
+
+def request_phase_confirm(phase_key):
+    """Register a phase for download confirmation and ensure its event exists."""
+    if phase_key not in _phase_confirm_events:
+        _phase_confirm_events[phase_key] = threading.Event()
+    return _phase_confirm_events[phase_key]
+
+
+def confirm_phase_download(phase_key):
+    """Mark a phase as downloaded by the user (via /api/confirm-phase/<kind>/<n>)."""
+    event = _phase_confirm_events.get(phase_key)
+    if event is not None:
+        event.set()
+    state_path = os.path.join(config.PHASES_DIR, "download_state.json")
+    if os.path.exists(state_path):
+        try:
+            with open(state_path, "r") as f:
+                state = json.load(f)
+        except Exception:
+            state = {}
+        confirmed = state.setdefault("confirmed", [])
+        if phase_key not in confirmed:
+            confirmed.append(phase_key)
+        state["confirmed"] = confirmed
+        os.makedirs(config.PHASES_DIR, exist_ok=True)
+        with open(state_path, "w") as f:
+            json.dump(state, f, default=str)
+
+
+def wait_for_phase_confirmation(phase_key):
+    """Block until the phase is confirmed by the user or a stop is requested."""
+    event = _phase_confirm_events.get(phase_key)
+    if event is None:
+        request_phase_confirm(phase_key)
+        event = _phase_confirm_events[phase_key]
+    while not event.is_set():
+        if is_stop_requested():
+            break
+        event.wait(0.5)
+
+
+# Phase sizes used when chunking symbols into phases
+EQUITY_PHASE_SIZE = 50
+EXPIRY_PHASE_SIZE = 30
 
 
 class DhanClient:
@@ -157,6 +208,11 @@ class DhanClient:
             with open(phase_path, "w") as f:
                 json.dump(phase_data, f, default=str)
 
+            # Wait for user confirmation that this phase's file was downloaded
+            phase_key = f"equity_{phase_index}"
+            request_phase_confirm(phase_key)
+            wait_for_phase_confirmation(phase_key)
+
             # Update state
             self._update_download_state(phase_index, len(downloaded_symbols), total_symbols)
 
@@ -218,6 +274,11 @@ class DhanClient:
             os.makedirs(config.PHASES_DIR, exist_ok=True)
             with open(phase_path, "w") as f:
                 json.dump(phase_data, f, default=str)
+
+            # Wait for user confirmation that this phase's file was downloaded
+            phase_key = f"expiry_{phase_index}"
+            request_phase_confirm(phase_key)
+            wait_for_phase_confirmation(phase_key)
 
             self._update_download_state(f"expiry_{phase_index}", len(downloaded_symbols), total_symbols)
 

@@ -117,6 +117,20 @@
         
         .btn-secondary { background: var(--border); color: var(--foreground); }
         
+        .btn-sm {
+            padding: 4px 12px;
+            font-size: 0.75rem;
+            margin-left: 8px;
+        }
+        
+        .phase-confirmed {
+            border-color: var(--success) !important;
+        }
+        
+        .phase-confirmed .phase-status {
+            color: var(--success);
+        }
+        
         .phase-list { display: grid; gap: 12px; margin-top: 16px; }
         
         .phase-item {
@@ -290,7 +304,7 @@
                     document.getElementById('date-details').textContent = 'Total period: ' + dp.total_days + ' days (' + dp.start_date + ' to ' + dp.end_date + '). Downloaded: ' + (dp.downloaded_days || 0) + ' days (' + (dp.downloaded_percent || 0) + '%). Remaining: ' + (dp.remaining_days || 0) + ' days (' + (dp.remaining_percent || 0) + '%).';
                 }
                 
-                // Phase list with download links
+                // Phase list with download links and confirm buttons
                 const phaseList = document.getElementById('phase-list');
                 phaseList.innerHTML = '';
                 
@@ -298,19 +312,34 @@
                 
                 allPhases.forEach(phase => {
                     const isExpiry = phase.startsWith('expiry_');
-                    const phaseNum = phase.split('_')[1] ? phase.split('_')[1].split('.')[0] : 0;
+                    const phaseNum = phase.split('_').pop().replace('.json', '');
                     
                     const status = isExpiry ? 'Expiry Phase ' + phaseNum : 'Equity Phase ' + phaseNum;
                     
+                    // Determine if this phase is already confirmed by the user
+                    const confirmed = state.confirmed && state.confirmed.includes(phase);
+                    const confirmedClass = confirmed ? 'phase-confirmed' : '';
+                    
+                    // Build the action buttons
+                    let actionHtml = '';
+                    if (confirmed) {
+                        actionHtml = `<span class="phase-status">✓ Confirmed</span>`;
+                    } else {
+                        actionHtml = `
+                            <a href="/download/${isExpiry ? 'expiry' : 'equity'}/phase/${phaseNum}" class="download-link" download>Download Phase ${phaseNum}</a>
+                            <button class="btn btn-sm btn-success confirm-phase-btn" data-phase="${phaseNum}" data-kind="${isExpiry ? 'expiry' : 'equity'}">Confirm</button>
+                        `;
+                    }
+                    
                     const item = document.createElement('div');
-                    item.className = 'phase-item';
+                    item.className = 'phase-item ' + confirmedClass;
                     
                     item.innerHTML = `
                         <div>
                             <span class="phase-number">${status}</span>
                             <div class="phase-status">${downloadedSymbols} / ${totalSymbols} symbols downloaded</div>
                         </div>
-                        <a href="/download/${isExpiry ? 'expiry' : 'equity'}/phase/${phaseNum}" class="download-link" download>Download Phase ${phaseNum}</a>
+                        <div>${actionHtml}</div>
                     `;
                     phaseList.appendChild(item);
                 });
@@ -384,6 +413,26 @@
         document.getElementById('start-btn').addEventListener('click', startDownload);
         document.getElementById('stop-btn').addEventListener('click', stopDownload);
         document.getElementById('refresh-btn').addEventListener('click', loadStatus);
+
+        // Confirm-phase buttons via event delegation
+        document.getElementById('phase-list').addEventListener('click', async function (e) {
+            const btn = e.target.closest('.confirm-phase-btn');
+            if (!btn) return;
+            const phaseNum = btn.getAttribute('data-phase');
+            const kind = btn.getAttribute('data-kind');
+            try {
+                const response = await fetch('/api/confirm-phase/' + kind + '/' + phaseNum, { method: 'POST' });
+                const data = await response.json();
+                if (data.status === 'confirmed') {
+                    showAlert('success', 'Phase ' + phaseNum + ' confirmed.');
+                } else {
+                    showAlert('error', 'Failed to confirm phase.');
+                }
+            } catch (err) {
+                showAlert('error', 'Failed to confirm phase.');
+            }
+            await loadStatus();
+        });
     </script>
 </body>
 </html>

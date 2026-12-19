@@ -2,12 +2,15 @@ import os
 import json
 import logging
 import threading
+import math
 from datetime import datetime
 from flask import Flask, send_file, jsonify, request, render_template, abort
 from config import (DHAN_CLIENT_ID, DHAN_CLIENT_SECRET, DHAN_ACCESS_TOKEN,
                     DHAN_API_BASE_URL, DOWNLOAD_DIR, PHASES_DIR, EQUITY_DIR,
                     EXPIRY_DIR, START_DATE, END_DATE)
-from dhan_client import DhanClient, set_stop_requested, is_stop_requested
+from dhan_client import (DhanClient, set_stop_requested, is_stop_requested,
+                         confirm_phase_download, EQUITY_PHASE_SIZE,
+                         EXPIRY_PHASE_SIZE)
 
 app = Flask(__name__)
 client = None
@@ -50,17 +53,25 @@ def _phase_sort_key(name):
 
 
 def get_date_progress(state):
-    """Compute 5-year date-range progress from downloaded symbol count."""
+    """Compute 5-year date-range progress based on user-confirmed phases."""
     try:
         start = datetime.strptime(START_DATE, "%Y-%m-%d")
         end = datetime.strptime(END_DATE, "%Y-%m-%d")
     except Exception:
         return None
     total_days = (end - start).days + 1
-    downloaded = int(state.get("downloaded_count", 0) or 0)
     total = int(state.get("total_count", 0) or 0)
+    confirmed = state.get("confirmed") or []
+    confirmed_count = len(confirmed)
+    # Total phases: equity phases (50 symbols each) + expiry phases (30 symbols each)
     if total > 0:
-        fraction = min(1.0, downloaded / total)
+        equity_phases = math.ceil(total / EQUITY_PHASE_SIZE)
+        expiry_phases = math.ceil(total / EXPIRY_PHASE_SIZE)
+        total_phases = equity_phases + expiry_phases
+    else:
+        total_phases = 0
+    if total_phases > 0:
+        fraction = min(1.0, confirmed_count / total_phases)
     else:
         fraction = 0.0
     downloaded_days = int(round(total_days * fraction))
@@ -114,6 +125,16 @@ def download_expiry_phase(phase_num):
     )
 
 
+@app.route("/api/confirm-phase/<kind>/<int:phase_num>", methods=["POST"])
+def confirm_phase_route(kind, phase_num):
+    """User confirms they downloaded a phase file; app proceeds to next phase."""
+    if kind not in ("equity", "expiry"):
+        abort(404)
+    phase_key = f"{kind}_{phase_num}"
+    confirm_phase_download(phase_key)
+    return jsonify({"status": "confirmed", "phase": phase_key})
+
+
 def _download_loop(progress_callback):
     """Run full download in a background thread."""
     global DOWNLOAD_RUNNING
@@ -143,6 +164,17 @@ def start_download_route():
 
     init_client()
     set_stop_requested(False)
+
+    # Validate that symbols are configured before starting the download
+    try:
+        symbols = client._symbols_or_default(None)
+    except NotImplementedError:
+        symbols = []
+    if not symbols:
+        return jsonify({
+            "status": "error",
+            "error": "No equity symbols configured. Set EQUITY_SYMBOLS in .env or implement get_equity_symbols per Dhan API docs."
+        }), 400
 
     progress_results = []
 
