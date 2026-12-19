@@ -10,6 +10,7 @@ from config import (DHAN_CLIENT_ID, DHAN_CLIENT_SECRET, DHAN_ACCESS_TOKEN,
                     EXPIRY_DIR, START_DATE, END_DATE)
 from dhan_client import (DhanClient, set_stop_requested, is_stop_requested,
                          confirm_phase_download, save_access_token,
+                         reset_heartbeat, get_heartbeat,
                          EQUITY_PHASE_SIZE, EXPIRY_PHASE_SIZE)
 
 app = Flask(__name__)
@@ -193,6 +194,7 @@ def start_download_route():
 
     init_client()
     set_stop_requested(False)
+    reset_heartbeat()
 
     # Refuse to start with an invalid token: otherwise every symbol request
     # would fail and fill phase files with errors.
@@ -251,6 +253,7 @@ def status():
     state = client.get_download_state()
     running = DOWNLOAD_RUNNING and download_thread is not None and download_thread.is_alive()
     state["running"] = running
+    state["heartbeat"] = get_heartbeat()
     state["date_progress"] = get_date_progress(state)
     phases = list_phase_files()
     phase_names = [p[1] for p in phases]

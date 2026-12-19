@@ -43,10 +43,10 @@ The implementation therefore keeps the requested **phase + confirmation workflow
 ## Function / event reference
 - `POST /api/generate-token` — body `{pin, totp}` → Dhan auth API → saves token to `.env` (chmod 600) → updates in-memory session headers.
 - `GET /api/token-status` — calls `/v2/profile` → `{valid, message}`.
-- `POST /api/start-download` — verifies token, resolves symbols, starts background thread; returns `401` for invalid token.
+- `POST /api/start-download` — verifies token, resolves symbols, starts background thread; returns `400` for invalid token (avoids a browser Basic-Auth re-prompt).
 - `POST /api/stop-download` — sets global stop flag; loops check it between symbols and while waiting.
 - `POST /api/confirm-phase/<kind>/<n>` — sets the phase `threading.Event` and appends the phase key to persisted `confirmed`.
-- `GET /api/status` — returns state + phase list + `date_progress` derived from confirmed phase count.
+- `GET /api/status` — returns state + phase list + `date_progress` derived from confirmed phase count, plus `heartbeat` (`state`: idle/active/stalled, `last_activity` ISO timestamp, `seconds_ago`, `current symbol`).
 - `GET /download/<kind>/phase/<n>` — streams the phase JSON file.
 - Phase key format: `equity_<n>` / `expiry_<n>`.
 
@@ -55,9 +55,10 @@ The implementation therefore keeps the requested **phase + confirmation workflow
 - **Stop event**: module-global `_stop_requested` boolean with `set_stop_requested()` / `is_stop_requested()`; checked by loops and the confirmation wait.
 - **HTTP events**: Flask request threads mutate events/state; the single-process model makes those mutations visible to the download thread.
 - **Token event**: successful generation mutates `client.session.headers` immediately (no restart needed) and persists the token for restarts.
+- **Heartbeat event**: `update_heartbeat(symbol)` is called before every symbol API call and after each phase file is saved; `get_heartbeat()` reports idle / active (≤60 s) / stalled. `reset_heartbeat()` runs at the start of each run.
 
 ## State management
-- **Volatile (process memory)**: `client`, `download_thread`, `DOWNLOAD_RUNNING` in `app.py`; `_stop_requested`, `_phase_confirm_events`, `_security_map_cache`/`_security_map_ts` in `dhan_client.py`.
+- **Volatile (process memory)**: `client`, `download_thread`, `DOWNLOAD_RUNNING` in `app.py`; `_stop_requested`, `_phase_confirm_events`, `_security_map_cache`/`_security_map_ts`, and the heartbeat (`_last_activity_ts`, `_last_symbol`, guarded by `_heartbeat_lock`) in `dhan_client.py`.
 - **Persisted**:
   - `app/.env` — credentials and `DHAN_API_BASE_URL=https://api.dhan.co/v2`; token written atomically via `save_access_token()`.
   - `app/data/phases/download_state.json` — `current_phase`, `downloaded_count`, `total_count`, `timestamp`, `running`, `confirmed[]`.

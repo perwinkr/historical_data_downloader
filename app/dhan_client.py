@@ -39,6 +39,45 @@ _phase_confirm_events = {}
 # download thread and from HTTP request threads).
 _state_lock = threading.RLock()
 
+# Live heartbeat: updated on every symbol API call so the UI can show that the
+# download thread is alive and progressing.
+_last_activity_ts = 0.0
+_last_symbol = None
+_heartbeat_lock = threading.Lock()
+
+
+def update_heartbeat(symbol=None):
+    """Record that the download loop is alive and working on ``symbol``."""
+    global _last_activity_ts, _last_symbol
+    with _heartbeat_lock:
+        _last_activity_ts = time.time()
+        if symbol is not None:
+            _last_symbol = symbol
+
+
+def reset_heartbeat():
+    """Clear the heartbeat when a new download run starts."""
+    global _last_activity_ts, _last_symbol
+    with _heartbeat_lock:
+        _last_activity_ts = 0.0
+        _last_symbol = None
+
+
+def get_heartbeat():
+    """Return live activity info for the UI."""
+    with _heartbeat_lock:
+        ts = _last_activity_ts
+        symbol = _last_symbol
+    if not ts:
+        return {"state": "idle", "last_activity": None, "seconds_ago": None, "symbol": None}
+    ago = round(time.time() - ts, 1)
+    return {
+        "state": "active" if ago <= 60 else "stalled",
+        "last_activity": datetime.fromtimestamp(ts).isoformat(),
+        "seconds_ago": ago,
+        "symbol": symbol,
+    }
+
 
 def request_phase_confirm(phase_key):
     """Register a phase for download confirmation and ensure its event exists."""
@@ -340,6 +379,7 @@ class DhanClient:
             for idx, symbol in enumerate(phase_symbols):
                 if is_stop_requested():
                     break
+                update_heartbeat(symbol)
                 try:
                     data = self.download_historical_data(
                         symbol, start_date, end_date, config.TIMEFRAME
@@ -363,6 +403,7 @@ class DhanClient:
             os.makedirs(config.PHASES_DIR, exist_ok=True)
             with open(phase_path, "w") as f:
                 json.dump(phase_data, f, default=str)
+            update_heartbeat()
 
             # Wait for user confirmation that this phase's file was downloaded
             request_phase_confirm(phase_key)
@@ -413,6 +454,7 @@ class DhanClient:
             for idx, symbol in enumerate(phase_symbols):
                 if is_stop_requested():
                     break
+                update_heartbeat(symbol)
                 try:
                     data = self.download_rolling_expiry_data(
                         symbol, end_date, config.TIMEFRAME
@@ -436,6 +478,7 @@ class DhanClient:
             os.makedirs(config.PHASES_DIR, exist_ok=True)
             with open(phase_path, "w") as f:
                 json.dump(phase_data, f, default=str)
+            update_heartbeat()
 
             # Wait for user confirmation that this phase's file was downloaded
             request_phase_confirm(phase_key)

@@ -197,6 +197,28 @@
             border-radius: 6px;
             font-size: 0.9rem;
         }
+
+        .heartbeat-dot {
+            display: inline-block;
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            margin-right: 8px;
+            background: var(--muted);
+            vertical-align: middle;
+        }
+
+        .heartbeat-dot.active {
+            background: var(--success);
+            animation: heartbeat-pulse 1s ease-in-out infinite;
+        }
+
+        .heartbeat-dot.stalled { background: var(--danger); }
+
+        @keyframes heartbeat-pulse {
+            0%, 100% { opacity: 1; transform: scale(1); }
+            50% { opacity: 0.35; transform: scale(0.7); }
+        }
     </style>
 </head>
 <body>
@@ -229,6 +251,10 @@
             <div class="status-row">
                 <span class="status-label">Status:</span>
                 <span id="status-badge" class="status-badge stopped">Stopped</span>
+            </div>
+            <div class="status-row">
+                <span class="status-label">Heartbeat:</span>
+                <span class="status-value"><span id="heartbeat-dot" class="heartbeat-dot"></span><span id="heartbeat-text">Idle</span></span>
             </div>
             <div class="status-row">
                 <span class="status-label">Current phase:</span>
@@ -304,7 +330,20 @@
                     badge.textContent = 'Stopped';
                     badge.className = 'status-badge stopped';
                 }
-                
+
+                // Heartbeat: live proof that the download thread is working
+                const hb = state.heartbeat || {};
+                const hbDot = document.getElementById('heartbeat-dot');
+                const hbText = document.getElementById('heartbeat-text');
+                hbDot.className = 'heartbeat-dot ' + (hb.state || 'idle');
+                if (hb.state === 'active') {
+                    hbText.textContent = 'Active — ' + (hb.symbol || 'working') + ' (' + hb.seconds_ago + 's ago)';
+                } else if (hb.state === 'stalled') {
+                    hbText.textContent = 'No activity for ' + hb.seconds_ago + 's';
+                } else {
+                    hbText.textContent = 'Idle';
+                }
+
                 // Current phase
                 document.getElementById('current-phase').textContent = state.current_phase || 0;
                 
