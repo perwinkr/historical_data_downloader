@@ -232,7 +232,7 @@
 
         <header>
             <h1>Dhan Historical Data Downloader</h1>
-            <p>Download 5 years of equity and rolling expiry data as CSV</p>
+            <p>Continuous phased CSV downloads with automatic resume and daily Dhan token refresh</p>
         </header>
         
         <div class="status-card">
@@ -241,15 +241,25 @@
                 <span id="token-status" class="status-value">Checking...</span>
             </div>
             <p style="font-size: 0.8rem; color: var(--muted); margin: 8px 0;">
-                Generate a fresh token with your Dhan PIN and the 6-digit code from your authenticator app.
-                Your PIN is never stored.
+                Configure automatic token generation daily at 11:00 PM Asia/Kolkata. The PIN and TOTP seed are stored only on this VPS in a permission-restricted config file; they are never displayed or logged.
             </p>
+            <div id="token-automation-status" class="phase-status" style="margin: 8px 0;">Checking daily token schedule…</div>
             <div class="controls" style="margin: 8px 0 0 0;">
-                <input type="password" id="token-pin" class="token-input" placeholder="Dhan PIN" autocomplete="off">
-                <input type="text" id="token-totp" class="token-input" placeholder="6-digit TOTP" inputmode="numeric" maxlength="6" autocomplete="off">
-                <button class="btn btn-primary" id="generate-token-btn">Generate Token</button>
+                <input type="text" id="automation-client-id" class="token-input" placeholder="Dhan Client ID" autocomplete="off">
+                <input type="password" id="automation-pin" class="token-input" placeholder="Dhan PIN" autocomplete="new-password">
+                <input type="password" id="automation-totp-secret" class="token-input" placeholder="TOTP secret seed (Base32)" autocomplete="new-password">
+                <button class="btn btn-primary" id="configure-token-automation-btn">Save &amp; Verify Schedule</button>
                 <button class="btn btn-secondary" id="check-token-btn">Check Token</button>
             </div>
+            <details style="margin-top: 12px;">
+                <summary style="cursor: pointer; color: var(--muted);">Manual one-time token refresh</summary>
+                <p style="font-size: 0.8rem; color: var(--muted);">Use a current 6-digit authenticator code. This code is not stored.</p>
+                <div class="controls">
+                    <input type="password" id="token-pin" class="token-input" placeholder="Dhan PIN" autocomplete="off">
+                    <input type="text" id="token-totp" class="token-input" placeholder="6-digit TOTP" inputmode="numeric" maxlength="6" autocomplete="off">
+                    <button class="btn btn-secondary" id="generate-token-btn">Generate Once</button>
+                </div>
+            </details>
         </div>
 
         <div class="status-card">
@@ -296,8 +306,9 @@
             </div>
         </div>
         
+        <p style="font-size: 0.85rem; color: var(--muted);">The downloader automatically advances between CSV phases. Stop is graceful; Start resumes from the last saved symbol checkpoint. Completed phases do not need manual confirmation.</p>
         <div class="controls">
-            <button class="btn btn-primary" id="start-btn">Start Download</button>
+            <button class="btn btn-primary" id="start-btn">Start / Resume Download</button>
             <button class="btn btn-danger" id="stop-btn" disabled>Stop Download</button>
             <button class="btn btn-secondary" id="refresh-btn">Refresh Status</button>
         </div>
@@ -328,7 +339,10 @@
                 
                 // Status badge
                 const badge = document.getElementById('status-badge');
-                if (running) {
+                if (running && state.stop_requested) {
+                    badge.textContent = 'Stopping';
+                    badge.className = 'status-badge stopped';
+                } else if (running) {
                     badge.textContent = 'Running';
                     badge.className = 'status-badge running';
                 } else {
@@ -402,7 +416,7 @@
                     } else {
                         actionHtml = `
                             <a href="download/${isExpiry ? 'expiry' : 'equity'}/phase/${phaseNum}" class="download-link" download>Download CSV</a>
-                            <button class="btn btn-sm btn-success confirm-phase-btn" data-phase="${phaseNum}" data-kind="${isExpiry ? 'expiry' : 'equity'}">Confirm</button>
+                            <button class="btn btn-sm btn-success confirm-phase-btn" data-phase="${phaseNum}" data-kind="${isExpiry ? 'expiry' : 'equity'}">Mark downloaded (optional)</button>
                         `;
                     }
                     
@@ -445,7 +459,7 @@
                 const response = await fetch('api/start-download', { method: 'POST' });
                 const data = await response.json();
                 if (data.status === 'started') {
-                    showAlert('success', 'Download started. It will proceed in the background.');
+                    showAlert('success', 'Download started/resumed from its saved checkpoint and will continue through phases automatically.');
                 } else {
                     showAlert('error', data.status === 'already_running' ? 'Download already running.' : (data.error || 'Failed to start download'));
                 }
@@ -460,7 +474,7 @@
                 const response = await fetch('api/stop-download', { method: 'POST' });
                 const data = await response.json();
                 if (data.status === 'stop_requested') {
-                    showAlert('success', 'Stop requested. Download will terminate.');
+                    showAlert('success', 'Stop requested. The current API call will finish and its checkpoint will be saved; Start will resume from there.');
                 }
             } catch (err) {
                 showAlert('error', 'Failed to stop download');
@@ -489,6 +503,65 @@
                 el.textContent = 'Could not check token';
                 el.style.color = 'var(--danger)';
             }
+        }
+
+        async function loadTokenAutomation() {
+            const el = document.getElementById('token-automation-status');
+            try {
+                const response = await fetch('api/token-automation');
+                const data = await response.json();
+                if (!data.configured) {
+                    el.textContent = 'Daily token generation is not configured.';
+                    el.style.color = 'var(--muted)';
+                    return;
+                }
+                const last = data.last_run_at
+                    ? ' Last attempt: ' + data.last_result + ' at ' + data.last_run_at + '.'
+                    : '';
+                el.textContent = (data.enabled ? 'Enabled' : 'Configured but disabled') +
+                    ' — daily at ' + data.scheduled_time + ' ' + data.timezone + '.' + last +
+                    (data.last_error ? ' (' + data.last_error + ')' : '');
+                el.style.color = data.enabled && data.last_result !== 'failed'
+                    ? 'var(--success)' : 'var(--warning)';
+            } catch (err) {
+                el.textContent = 'Could not load token schedule status.';
+                el.style.color = 'var(--danger)';
+            }
+        }
+
+        async function configureTokenAutomation() {
+            const clientId = document.getElementById('automation-client-id').value.trim();
+            const pin = document.getElementById('automation-pin').value.trim();
+            const totpSecret = document.getElementById('automation-totp-secret').value.trim();
+            if (!clientId || !pin || !totpSecret) {
+                showAlert('error', 'Enter the client ID, PIN, and TOTP secret seed. Do not enter a current 6-digit code here.');
+                return;
+            }
+            const btn = document.getElementById('configure-token-automation-btn');
+            btn.disabled = true;
+            btn.textContent = 'Verifying…';
+            try {
+                const response = await fetch('api/token-automation', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ client_id: clientId, pin: pin, totp_secret: totpSecret })
+                });
+                const data = await response.json();
+                if (response.ok && data.status === 'configured') {
+                    showAlert('success', 'Credentials verified. Automatic generation is scheduled for daily at 11:00 PM Asia/Kolkata.');
+                } else {
+                    showAlert('error', data.error || 'Could not configure automatic token generation.');
+                }
+            } catch (err) {
+                showAlert('error', 'Could not reach the application server.');
+            } finally {
+                document.getElementById('automation-client-id').value = '';
+                document.getElementById('automation-pin').value = '';
+                document.getElementById('automation-totp-secret').value = '';
+                btn.disabled = false;
+                btn.textContent = 'Save & Verify Schedule';
+            }
+            await Promise.all([loadTokenAutomation(), checkToken()]);
         }
 
         async function generateToken() {
@@ -529,6 +602,7 @@
         // Initial load
         loadStatus();
         checkToken();
+        loadTokenAutomation();
         
         // Polling for live status
         setInterval(loadStatus, 2000);
@@ -539,6 +613,7 @@
         document.getElementById('refresh-btn').addEventListener('click', loadStatus);
         document.getElementById('generate-token-btn').addEventListener('click', generateToken);
         document.getElementById('check-token-btn').addEventListener('click', checkToken);
+        document.getElementById('configure-token-automation-btn').addEventListener('click', configureTokenAutomation);
 
         // Confirm-phase buttons via event delegation
         document.getElementById('phase-list').addEventListener('click', async function (e) {

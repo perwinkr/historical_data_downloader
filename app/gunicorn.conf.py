@@ -15,6 +15,12 @@ max_requests = 1000
 max_requests_jitter = 50
 preload_app = True
 
+
+def post_worker_init(worker):
+    """Start daily token scheduling in the single application worker."""
+    from app import ensure_token_scheduler
+    ensure_token_scheduler()
+
 # Logging
 accesslog = "-"
 errorlog = "-"

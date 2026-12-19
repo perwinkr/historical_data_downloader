@@ -32,9 +32,6 @@ def is_stop_requested():
     return _stop_requested
 
 
-# Phase-confirmation registry: key -> threading.Event
-_phase_confirm_events = {}
-
 # Reentrant lock protecting download_state.json (read/modify/write from the
 # download thread and from HTTP request threads).
 _state_lock = threading.RLock()
@@ -43,7 +40,6 @@ _state_lock = threading.RLock()
 # download thread is alive and progressing.
 _last_activity_ts = 0.0
 _last_symbol = None
-_waiting_phase = None
 _heartbeat_lock = threading.Lock()
 
 
@@ -58,18 +54,10 @@ def update_heartbeat(symbol=None):
 
 def reset_heartbeat():
     """Clear the heartbeat when a new download run starts."""
-    global _last_activity_ts, _last_symbol, _waiting_phase
+    global _last_activity_ts, _last_symbol
     with _heartbeat_lock:
         _last_activity_ts = 0.0
         _last_symbol = None
-        _waiting_phase = None
-
-
-def set_waiting_phase(phase_key):
-    """Mark the loop as paused waiting for the user to confirm a phase."""
-    global _waiting_phase
-    with _heartbeat_lock:
-        _waiting_phase = phase_key
 
 
 def get_heartbeat(running=True):
@@ -77,41 +65,25 @@ def get_heartbeat(running=True):
     with _heartbeat_lock:
         ts = _last_activity_ts
         symbol = _last_symbol
-        waiting = _waiting_phase
     if not running or not ts:
         return {"state": "idle", "last_activity": None, "seconds_ago": None,
-                "symbol": None, "phase": None}
+                "symbol": None}
     ago = round(time.time() - ts, 1)
-    if waiting:
-        state = "waiting"
-    else:
-        state = "active" if ago <= 60 else "stalled"
     return {
-        "state": state,
+        "state": "active" if ago <= 60 else "stalled",
         "last_activity": datetime.fromtimestamp(ts).isoformat(),
         "seconds_ago": ago,
         "symbol": symbol,
-        "phase": waiting,
     }
 
 
-def request_phase_confirm(phase_key):
-    """Register a phase for download confirmation and ensure its event exists."""
-    if phase_key not in _phase_confirm_events:
-        _phase_confirm_events[phase_key] = threading.Event()
-    return _phase_confirm_events[phase_key]
-
-
 def confirm_phase_download(phase_key):
-    """Mark a phase as downloaded by the user (via /api/confirm-phase/<kind>/<n>)."""
-    event = _phase_confirm_events.get(phase_key)
-    if event is not None:
-        event.set()
+    """Record optional user acknowledgment of a downloaded phase."""
     state_path = os.path.join(config.PHASES_DIR, "download_state.json")
     with _state_lock:
         if os.path.exists(state_path):
             try:
-                with open(state_path, "r") as f:
+                with open(state_path, "r", encoding="utf-8") as f:
                     state = json.load(f)
             except Exception:
                 state = {}
@@ -120,46 +92,53 @@ def confirm_phase_download(phase_key):
         confirmed = state.setdefault("confirmed", [])
         if phase_key not in confirmed:
             confirmed.append(phase_key)
-        state["confirmed"] = confirmed
         os.makedirs(config.PHASES_DIR, exist_ok=True)
-        with open(state_path, "w") as f:
+        tmp_path = state_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(state, f, default=str)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, state_path)
 
 
-def wait_for_phase_confirmation(phase_key):
-    """Block until the phase is confirmed by the user or a stop is requested."""
-    event = _phase_confirm_events.get(phase_key)
-    if event is None:
-        request_phase_confirm(phase_key)
-        event = _phase_confirm_events[phase_key]
-    while not event.is_set():
-        if is_stop_requested():
-            break
-        event.wait(0.5)
+def save_env_values(values):
+    """Atomically save app settings with owner-only permissions."""
+    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    try:
+        with open(env_path, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        lines = []
+
+    normalized = {str(key): str(value).replace("\n", "").replace("\r", "")
+                  for key, value in values.items()}
+    updated = set()
+    out = []
+    for line in lines:
+        key, separator, _ = line.partition("=")
+        if separator and key in normalized:
+            if key not in updated:
+                out.append(f"{key}={normalized[key]}\n")
+                updated.add(key)
+        else:
+            out.append(line)
+    for key, value in normalized.items():
+        if key not in updated:
+            out.append(f"{key}={value}\n")
+
+    tmp_path = env_path + ".tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.writelines(out)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, env_path)
 
 
 def save_access_token(token):
     """Persist a newly generated access token to the app's .env file."""
-    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
-    with open(env_path, "r", encoding="utf-8") as f:
-        lines = f.readlines()
-
-    updated = False
-    out = []
-    for line in lines:
-        if line.strip().startswith("DHAN_ACCESS_TOKEN="):
-            out.append(f"DHAN_ACCESS_TOKEN={token}\n")
-            updated = True
-        else:
-            out.append(line)
-    if not updated:
-        out.append(f"DHAN_ACCESS_TOKEN={token}\n")
-
-    tmp_path = env_path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.writelines(out)
-    os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, env_path)
+    save_env_values({"DHAN_ACCESS_TOKEN": token})
 
 
 def _flatten_phase_rows(phase_data):
@@ -225,6 +204,32 @@ def write_phase_csv(phase_data, path):
             writer.writerow(row)
 
 
+def load_phase_checkpoint(path):
+    """Load the latest saved result for each symbol from a JSONL checkpoint."""
+    records = {}
+    if not os.path.exists(path):
+        return records
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            try:
+                entry = json.loads(line)
+                if isinstance(entry, dict) and entry.get("symbol"):
+                    records[entry["symbol"]] = entry
+            except (json.JSONDecodeError, TypeError):
+                # Ignore a truncated final line after an abrupt process stop.
+                continue
+    return records
+
+
+def append_phase_checkpoint(path, entry):
+    """Durably append one symbol result to its restart checkpoint."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, default=str) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
 # Phase sizes used when chunking symbols into phases
 EQUITY_PHASE_SIZE = 50
 EXPIRY_PHASE_SIZE = 30
@@ -239,6 +244,7 @@ class DhanClient:
         self.access_token = access_token
         self.base_url = base_url.rstrip("/")
         self.session = requests.Session()
+        self._auth_lock = threading.RLock()
         # Dhan requires these headers on every API request (not Bearer auth).
         self.session.headers.update({
             "access-token": access_token,
@@ -251,9 +257,10 @@ class DhanClient:
         """Make API request with error handling."""
         url = f"{self.base_url}{endpoint}"
         try:
-            response = self.session.request(method, url, timeout=30, **kwargs)
-            response.raise_for_status()
-            return response.json()
+            with self._auth_lock:
+                response = self.session.request(method, url, timeout=30, **kwargs)
+                response.raise_for_status()
+                return response.json()
         except requests.exceptions.RequestException as e:
             logger.error(f"API request failed: {e}")
             raise
@@ -275,7 +282,10 @@ class DhanClient:
             response = requests.post(url, params=params, timeout=30)
             result = response.json()
         except (requests.exceptions.RequestException, ValueError) as e:
-            raise RuntimeError(f"Could not contact Dhan token service: {e}") from e
+            # Request exception text can include the PIN/TOTP query string.
+            raise RuntimeError(
+                f"Could not contact Dhan token service ({type(e).__name__})"
+            ) from None
 
         if response.status_code != 200:
             message = result.get("errorMessage") or result.get("remarks") or str(result)
@@ -287,19 +297,21 @@ class DhanClient:
         if not token:
             raise RuntimeError(f"Dhan did not return an access token: {str(result)[:200]}")
 
-        self.access_token = token
-        self.session.headers.update({
-            "access-token": token,
-            "client-id": self.client_id,
-        })
+        with self._auth_lock:
+            self.access_token = token
+            self.session.headers.update({
+                "access-token": token,
+                "client-id": self.client_id,
+            })
         return token
 
     def verify_access_token(self):
         """Return (is_valid, message) by calling Dhan's /profile endpoint."""
         try:
-            response = self.session.get(f"{self.base_url}/profile", timeout=30)
+            with self._auth_lock:
+                response = self.session.get(f"{self.base_url}/profile", timeout=30)
         except requests.exceptions.RequestException as e:
-            return False, f"Could not reach Dhan: {e}"
+            return False, f"Could not reach Dhan: {type(e).__name__}"
         if response.status_code == 200:
             return True, "Token is valid"
         try:
@@ -425,169 +437,117 @@ class DhanClient:
         except NotImplementedError:
             return config.EQUITY_SYMBOLS
 
-    def download_5year_equity_1min(self, symbols=None, progress_callback=None):
-        """Download 5 years of 1-minute equity data for all symbols in phases."""
-        symbols = self._symbols_or_default(symbols)
+    def _download_phased(self, kind, symbols, phase_size, fetch_symbol, progress_callback=None):
+        """Download phases continuously, checkpointing each symbol for resume."""
         total_symbols = len(symbols)
-        start_date = config.START_DATE
-        end_date = config.END_DATE
-
-        logger.info(f"Starting 5-year equity download for {total_symbols} symbols")
-        logger.info(f"Date range: {start_date} to {end_date}")
-
-        phase_index = 0
         downloaded_symbols = []
-        confirmed = set(self.get_download_state().get("confirmed") or [])
+        state = self.get_download_state()
+        completed_phases = set(state.get("completed_phases") or [])
+        completed_phases.update(state.get("confirmed") or [])
+        prefix = "expiry_phase_" if kind == "expiry" else "phase_"
 
-        # Process in chunks/phases
-        phase_size = EQUITY_PHASE_SIZE
-
-        for i in range(0, total_symbols, phase_size):
+        for offset in range(0, total_symbols, phase_size):
             if is_stop_requested():
                 break
-            phase_symbols = symbols[i:i + phase_size]
-            phase_index += 1
+            phase_index = offset // phase_size + 1
+            phase_symbols = symbols[offset:offset + phase_size]
+            phase_key = f"{kind}_{phase_index}"
+            phase_path = os.path.join(config.PHASES_DIR, f"{prefix}{phase_index}.csv")
+            checkpoint_path = os.path.join(
+                config.PHASES_DIR, f"{phase_key}.checkpoint.jsonl"
+            )
 
-            phase_key = f"equity_{phase_index}"
-            if phase_key in confirmed:
-                logger.info(f"Skipping already confirmed {phase_key}")
+            if phase_key in completed_phases and os.path.exists(phase_path):
                 downloaded_symbols.extend(phase_symbols)
                 continue
 
-            phase_data = []
+            records = load_phase_checkpoint(checkpoint_path)
             for idx, symbol in enumerate(phase_symbols):
                 if is_stop_requested():
                     break
+                saved = records.get(symbol)
+                if saved and "data" in saved:
+                    downloaded_symbols.append(symbol)
+                    continue
+
                 update_heartbeat(symbol)
                 try:
-                    data = self.download_historical_data(
-                        symbol, start_date, end_date, config.TIMEFRAME
-                    )
-                    phase_data.append({"symbol": symbol, "data": data})
-                    downloaded_symbols.append(symbol)
-
-                    if progress_callback:
-                        progress_callback(
-                            phase_index,
-                            (i + idx + 1),
-                            total_symbols,
-                            symbol,
-                        )
+                    entry = {"symbol": symbol, "data": fetch_symbol(symbol)}
                 except Exception as e:
-                    logger.warning(f"Failed to download data for {symbol}: {e}")
-                    phase_data.append({"symbol": symbol, "error": str(e)})
+                    logger.warning("Failed to download %s for %s: %s", kind, symbol, e)
+                    entry = {"symbol": symbol, "error": str(e)}
 
-            # Save phase data to disk
-            phase_path = os.path.join(config.PHASES_DIR, f"phase_{phase_index}.csv")
-            os.makedirs(config.PHASES_DIR, exist_ok=True)
+                records[symbol] = entry
+                append_phase_checkpoint(checkpoint_path, entry)
+                if "data" in entry:
+                    downloaded_symbols.append(symbol)
+                self._update_download_state(
+                    phase_index, len(downloaded_symbols), total_symbols,
+                    running=True, current_kind=kind, current_symbol=symbol,
+                    current_symbol_index=offset + idx + 1,
+                )
+                if progress_callback:
+                    progress_callback(phase_index, offset + idx + 1, total_symbols, symbol)
+
+            if is_stop_requested():
+                break
+
+            phase_data = [records[symbol] for symbol in phase_symbols if symbol in records]
             write_phase_csv(phase_data, phase_path)
+            try:
+                os.remove(checkpoint_path)
+            except FileNotFoundError:
+                pass
             update_heartbeat()
-
-            # Wait for user confirmation that this phase's file was downloaded
-            request_phase_confirm(phase_key)
-            set_waiting_phase(phase_key)
-            wait_for_phase_confirmation(phase_key)
-            set_waiting_phase(None)
-
-            # Update state
-            self._update_download_state(phase_index, len(downloaded_symbols), total_symbols)
-
+            self._update_download_state(
+                phase_index, len(downloaded_symbols), total_symbols,
+                running=True, current_kind=kind, current_symbol=None,
+                current_symbol_index=min(offset + len(phase_symbols), total_symbols),
+                completed_phase=phase_key,
+            )
+            completed_phases.add(phase_key)
             if progress_callback:
                 progress_callback(
-                    phase_index,
-                    len(downloaded_symbols),
-                    total_symbols,
-                    None,
-                    completed=True,
+                    phase_index, len(downloaded_symbols), total_symbols,
+                    None, completed=True,
                 )
 
-        logger.info(f"5-year equity download complete: {len(downloaded_symbols)} symbols processed")
         return len(downloaded_symbols)
+
+    def download_5year_equity_1min(self, symbols=None, progress_callback=None):
+        """Download equity data in CSV phases, resuming from symbol checkpoints."""
+        symbols = self._symbols_or_default(symbols)
+        logger.info("Starting equity download for %s symbols (%s to %s)",
+                    len(symbols), config.START_DATE, config.END_DATE)
+        return self._download_phased(
+            "equity", symbols, EQUITY_PHASE_SIZE,
+            lambda symbol: self.download_historical_data(
+                symbol, config.START_DATE, config.END_DATE, config.TIMEFRAME
+            ),
+            progress_callback,
+        )
 
     def download_5year_rolling_expiry(self, symbols=None, progress_callback=None):
-        """Download 5 years of rolling expiry data in phases."""
+        """Download rolling expiry data continuously with resumable phases."""
         symbols = self._symbols_or_default(symbols)
-        total_symbols = len(symbols)
-        end_date = config.END_DATE
+        logger.info("Starting rolling expiry download for %s symbols", len(symbols))
+        return self._download_phased(
+            "expiry", symbols, EXPIRY_PHASE_SIZE,
+            lambda symbol: self.download_rolling_expiry_data(
+                symbol, config.END_DATE, config.TIMEFRAME
+            ),
+            progress_callback,
+        )
 
-        logger.info(f"Starting 5-year rolling expiry download for {total_symbols} symbols")
-
-        phase_index = 0
-        downloaded_symbols = []
-        confirmed = set(self.get_download_state().get("confirmed") or [])
-
-        phase_size = EXPIRY_PHASE_SIZE
-
-        for i in range(0, total_symbols, phase_size):
-            if is_stop_requested():
-                break
-            phase_symbols = symbols[i:i + phase_size]
-            phase_index += 1
-
-            phase_key = f"expiry_{phase_index}"
-            if phase_key in confirmed:
-                logger.info(f"Skipping already confirmed {phase_key}")
-                downloaded_symbols.extend(phase_symbols)
-                continue
-
-            phase_data = []
-            for idx, symbol in enumerate(phase_symbols):
-                if is_stop_requested():
-                    break
-                update_heartbeat(symbol)
-                try:
-                    data = self.download_rolling_expiry_data(
-                        symbol, end_date, config.TIMEFRAME
-                    )
-                    phase_data.append({"symbol": symbol, "data": data})
-                    downloaded_symbols.append(symbol)
-
-                    if progress_callback:
-                        progress_callback(
-                            phase_index,
-                            (i + idx + 1),
-                            total_symbols,
-                            symbol,
-                        )
-                except Exception as e:
-                    logger.warning(f"Failed to download rolling expiry for {symbol}: {e}")
-                    phase_data.append({"symbol": symbol, "error": str(e)})
-
-            # Save phase data
-            phase_path = os.path.join(config.PHASES_DIR, f"expiry_phase_{phase_index}.csv")
-            os.makedirs(config.PHASES_DIR, exist_ok=True)
-            write_phase_csv(phase_data, phase_path)
-            update_heartbeat()
-
-            # Wait for user confirmation that this phase's file was downloaded
-            request_phase_confirm(phase_key)
-            set_waiting_phase(phase_key)
-            wait_for_phase_confirmation(phase_key)
-            set_waiting_phase(None)
-
-            self._update_download_state(f"expiry_{phase_index}", len(downloaded_symbols), total_symbols)
-
-            if progress_callback:
-                progress_callback(
-                    phase_index,
-                    len(downloaded_symbols),
-                    total_symbols,
-                    None,
-                    completed=True,
-                )
-
-        logger.info(f"5-year rolling expiry download complete: {len(downloaded_symbols)} symbols")
-        return len(downloaded_symbols)
-
-    def _update_download_state(self, phase_number, downloaded_count, total_count, running=False):
-        """Persist download state, preserving the confirmed-phase list."""
+    def _update_download_state(self, phase_number, downloaded_count, total_count,
+                               running=False, completed_phase=None, **details):
+        """Persist progress and completed-phase metadata atomically under lock."""
         state_path = os.path.join(config.PHASES_DIR, "download_state.json")
         with _state_lock:
             try:
                 current = self.get_download_state()
             except Exception:
                 current = {}
-            # Copy the existing state so "confirmed" and other fields survive.
             state = dict(current)
             state.update({
                 "current_phase": phase_number if isinstance(phase_number, int)
@@ -597,10 +557,18 @@ class DhanClient:
                 "timestamp": datetime.now().isoformat(),
                 "running": running,
             })
+            state.update(details)
             state.setdefault("confirmed", [])
+            completed = state.setdefault("completed_phases", [])
+            if completed_phase and completed_phase not in completed:
+                completed.append(completed_phase)
             os.makedirs(config.PHASES_DIR, exist_ok=True)
-            with open(state_path, "w") as f:
+            tmp_path = state_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(state, f, default=str)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, state_path)
 
     def get_download_state(self):
         """Get current download progress state."""
@@ -613,4 +581,4 @@ class DhanClient:
                 except Exception:
                     pass
         return {"current_phase": 0, "downloaded_count": 0, "total_count": 0,
-                "confirmed": [], "running": False}
+                "confirmed": [], "completed_phases": [], "running": False}

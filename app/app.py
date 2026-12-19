@@ -3,13 +3,15 @@ import json
 import logging
 import threading
 import math
-from datetime import datetime
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+import pyotp
 from flask import Flask, send_file, jsonify, request, render_template, abort
 from config import (DHAN_CLIENT_ID, DHAN_CLIENT_SECRET, DHAN_ACCESS_TOKEN,
                     DHAN_API_BASE_URL, DOWNLOAD_DIR, PHASES_DIR, EQUITY_DIR,
                     EXPIRY_DIR, START_DATE, END_DATE)
 from dhan_client import (DhanClient, set_stop_requested, is_stop_requested,
-                         confirm_phase_download, save_access_token,
+                         confirm_phase_download, save_access_token, save_env_values,
                          reset_heartbeat, get_heartbeat,
                          EQUITY_PHASE_SIZE, EXPIRY_PHASE_SIZE)
 
@@ -22,15 +24,210 @@ logger = logging.getLogger(__name__)
 
 
 def init_client():
-    """Initialize Dhan client from environment variables."""
+    """Initialize Dhan client from the current process configuration."""
     global client
     if client is None:
         client = DhanClient(
-            client_id=DHAN_CLIENT_ID,
-            client_secret=DHAN_CLIENT_SECRET,
-            access_token=DHAN_ACCESS_TOKEN,
-            base_url=DHAN_API_BASE_URL,
+            client_id=os.getenv("DHAN_CLIENT_ID", DHAN_CLIENT_ID),
+            client_secret=os.getenv("DHAN_CLIENT_SECRET", DHAN_CLIENT_SECRET),
+            access_token=os.getenv("DHAN_ACCESS_TOKEN", DHAN_ACCESS_TOKEN),
+            base_url=os.getenv("DHAN_API_BASE_URL", DHAN_API_BASE_URL),
         )
+
+
+TOKEN_TIMEZONE = "Asia/Kolkata"
+TOKEN_SCHEDULE_TIME = "23:00"
+_token_scheduler_started = False
+_token_scheduler_lock = threading.Lock()
+_token_scheduler_wakeup = threading.Event()
+_token_scheduler_status_lock = threading.Lock()
+_token_scheduler_status = {"last_run_at": None, "last_result": "not_run", "last_error": None}
+
+
+def _token_scheduler_state_path():
+    return os.path.join(PHASES_DIR, "token_scheduler_state.json")
+
+
+def _load_token_scheduler_status():
+    global _token_scheduler_status
+    try:
+        with open(_token_scheduler_state_path(), "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        with _token_scheduler_status_lock:
+            _token_scheduler_status.update(saved)
+    except (OSError, ValueError):
+        pass
+
+
+def _save_token_scheduler_status(status):
+    with _token_scheduler_status_lock:
+        _token_scheduler_status.update(status)
+        current = dict(_token_scheduler_status)
+    os.makedirs(PHASES_DIR, exist_ok=True)
+    path = _token_scheduler_state_path()
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(current, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, path)
+
+
+def _automatic_token_configured():
+    return all(os.getenv(key, "").strip() for key in (
+        "DHAN_CLIENT_ID", "DHAN_AUTO_TOKEN_PIN", "DHAN_TOTP_SECRET"
+    )) and os.getenv("DHAN_AUTO_TOKEN_ENABLED", "false").lower() == "true"
+
+
+def token_automation_status():
+    with _token_scheduler_status_lock:
+        last = dict(_token_scheduler_status)
+    return {
+        "enabled": _automatic_token_configured(),
+        "configured": bool(os.getenv("DHAN_CLIENT_ID") and
+                            os.getenv("DHAN_AUTO_TOKEN_PIN") and
+                            os.getenv("DHAN_TOTP_SECRET")),
+        "scheduled_time": TOKEN_SCHEDULE_TIME,
+        "timezone": TOKEN_TIMEZONE,
+        **last,
+    }
+
+
+def _generate_scheduled_token(credentials=None):
+    """Generate and verify a token using saved or newly submitted credentials."""
+    init_client()
+    credentials = credentials or {}
+    client_id = str(credentials.get("client_id", os.getenv("DHAN_CLIENT_ID", ""))).strip()
+    pin = str(credentials.get("pin", os.getenv("DHAN_AUTO_TOKEN_PIN", ""))).strip()
+    secret = str(credentials.get("totp_secret", os.getenv("DHAN_TOTP_SECRET", "")))
+    secret = secret.strip().replace(" ", "").replace("-", "").upper()
+    if not client_id or not pin or not secret:
+        raise RuntimeError("Automatic token credentials are not configured")
+
+    previous_id = client.client_id
+    previous_token = client.access_token
+    previous_header_id = client.session.headers.get("client-id")
+    with client._auth_lock:
+        client.client_id = client_id
+        client.session.headers.update({"client-id": client_id})
+    try:
+        current_totp = pyotp.TOTP(secret).now()
+        token = client.generate_access_token(pin, current_totp)
+        valid, message = client.verify_access_token()
+        if not valid:
+            raise RuntimeError(f"Dhan token verification failed: {message}")
+        save_env_values({
+            "DHAN_CLIENT_ID": client_id,
+            "DHAN_AUTO_TOKEN_PIN": pin,
+            "DHAN_TOTP_SECRET": secret,
+            "DHAN_AUTO_TOKEN_ENABLED": "true",
+            "DHAN_TOKEN_TIMEZONE": TOKEN_TIMEZONE,
+            "DHAN_TOKEN_SCHEDULE_TIME": TOKEN_SCHEDULE_TIME,
+            "DHAN_ACCESS_TOKEN": token,
+        })
+        os.environ.update({
+            "DHAN_CLIENT_ID": client_id,
+            "DHAN_AUTO_TOKEN_PIN": pin,
+            "DHAN_TOTP_SECRET": secret,
+            "DHAN_AUTO_TOKEN_ENABLED": "true",
+            "DHAN_ACCESS_TOKEN": token,
+        })
+        return message
+    except Exception:
+        with client._auth_lock:
+            client.client_id = previous_id
+            client.session.headers.update({"client-id": previous_header_id or previous_id})
+            client.access_token = previous_token
+            client.session.headers.update({"access-token": previous_token})
+        raise
+
+
+def _token_scheduler_loop():
+    _load_token_scheduler_status()
+    last_attempt_date = None
+    with _token_scheduler_status_lock:
+        prior_run = _token_scheduler_status.get("last_scheduled_date")
+    if prior_run:
+        try:
+            last_attempt_date = datetime.strptime(prior_run, "%Y-%m-%d").date()
+        except ValueError:
+            pass
+
+    last_result = None
+    while True:
+        with _token_scheduler_status_lock:
+            prior_run = _token_scheduler_status.get("last_scheduled_date")
+            last_result = _token_scheduler_status.get("last_result")
+        if prior_run:
+            try:
+                saved_attempt_date = datetime.strptime(prior_run, "%Y-%m-%d").date()
+                if last_attempt_date is None or saved_attempt_date > last_attempt_date:
+                    last_attempt_date = saved_attempt_date
+            except ValueError:
+                pass
+        if not _automatic_token_configured():
+            _token_scheduler_wakeup.wait(60)
+            _token_scheduler_wakeup.clear()
+            continue
+        now = datetime.now(ZoneInfo(TOKEN_TIMEZONE))
+        scheduled = now.replace(hour=23, minute=0, second=0, microsecond=0)
+        if now < scheduled:
+            delay = max(1, (scheduled - now).total_seconds())
+        elif last_attempt_date != now.date():
+            delay = 0
+        elif last_result == "failed":
+            delay = 300
+        else:
+            delay = max(1, (scheduled + timedelta(days=1) - now).total_seconds())
+        if _token_scheduler_wakeup.wait(delay):
+            _token_scheduler_wakeup.clear()
+            continue
+
+        now = datetime.now(ZoneInfo(TOKEN_TIMEZONE))
+        scheduled = now.replace(hour=23, minute=0, second=0, microsecond=0)
+        if now < scheduled:
+            continue
+        if last_attempt_date == now.date() and last_result != "failed":
+            continue
+        last_attempt_date = now.date()
+        last_result = "running"
+        scheduled_date = now.date().isoformat()
+        _save_token_scheduler_status({
+            "last_scheduled_date": scheduled_date,
+            "last_run_at": now.isoformat(),
+            "last_result": "running",
+            "last_error": None,
+        })
+        try:
+            _generate_scheduled_token()
+            _save_token_scheduler_status({"last_result": "success", "last_error": None})
+            logger.info("Scheduled Dhan token generation succeeded")
+        except Exception as exc:
+            # Never log exception text: auth libraries may include request URLs.
+            _save_token_scheduler_status({
+                "last_result": "failed",
+                "last_error": type(exc).__name__,
+            })
+            logger.error("Scheduled Dhan token generation failed (%s)", type(exc).__name__)
+
+
+def ensure_token_scheduler():
+    """Start at most one daily token scheduler thread in this worker process."""
+    global _token_scheduler_started
+    with _token_scheduler_lock:
+        if _token_scheduler_started:
+            return
+        _token_scheduler_started = True
+        threading.Thread(
+            target=_token_scheduler_loop,
+            name="dhan-token-scheduler",
+            daemon=True,
+        ).start()
+
+
+@app.before_request
+def _ensure_background_scheduler():
+    ensure_token_scheduler()
 
 
 def list_phase_files():
@@ -54,7 +251,7 @@ def _phase_sort_key(name):
 
 
 def get_date_progress(state):
-    """Compute 5-year date-range progress based on user-confirmed phases."""
+    """Estimate date-range progress from completed data phases."""
     try:
         start = datetime.strptime(START_DATE, "%Y-%m-%d")
         end = datetime.strptime(END_DATE, "%Y-%m-%d")
@@ -62,8 +259,9 @@ def get_date_progress(state):
         return None
     total_days = (end - start).days + 1
     total = int(state.get("total_count", 0) or 0)
-    confirmed = state.get("confirmed") or []
-    confirmed_count = len(confirmed)
+    completed = set(state.get("completed_phases") or [])
+    completed.update(state.get("confirmed") or [])
+    completed_count = len(completed)
     # Total phases: equity phases (50 symbols each) + expiry phases (30 symbols each)
     if total > 0:
         equity_phases = math.ceil(total / EQUITY_PHASE_SIZE)
@@ -72,7 +270,7 @@ def get_date_progress(state):
     else:
         total_phases = 0
     if total_phases > 0:
-        fraction = min(1.0, confirmed_count / total_phases)
+        fraction = min(1.0, completed_count / total_phases)
     else:
         fraction = 0.0
     downloaded_days = int(round(total_days * fraction))
@@ -136,6 +334,51 @@ def confirm_phase_route(kind, phase_num):
     return jsonify({"status": "confirmed", "phase": phase_key})
 
 
+@app.route("/api/token-automation", methods=["GET", "POST"])
+def token_automation_route():
+    """Read schedule status or securely configure daily token generation."""
+    if request.method == "GET":
+        return jsonify(token_automation_status())
+
+    data = request.get_json(silent=True) or {}
+    credentials = {
+        "client_id": str(data.get("client_id", "")).strip(),
+        "pin": str(data.get("pin", "")).strip(),
+        "totp_secret": str(data.get("totp_secret", "")).strip(),
+    }
+    if not all(credentials.values()):
+        return jsonify({"status": "error", "error": "Client ID, PIN, and TOTP secret seed are required."}), 400
+    credentials["totp_secret"] = credentials["totp_secret"].replace(" ", "").replace("-", "").upper()
+    try:
+        # Validate TOTP seed shape before making an auth request.
+        pyotp.TOTP(credentials["totp_secret"]).now()
+        message = _generate_scheduled_token(credentials)
+    except Exception as exc:
+        logger.error("Token automation setup failed (%s)", type(exc).__name__)
+        return jsonify({
+            "status": "error",
+            "error": "Setup could not be verified with Dhan. Check the client ID, PIN, TOTP seed, and Dhan availability.",
+        }), 400
+
+    configured_at = datetime.now(ZoneInfo(TOKEN_TIMEZONE))
+    setup_status = {
+        "last_run_at": configured_at.isoformat(),
+        "last_result": "success",
+        "last_error": None,
+    }
+    if configured_at.hour >= 23:
+        setup_status["last_scheduled_date"] = configured_at.date().isoformat()
+    _save_token_scheduler_status(setup_status)
+    ensure_token_scheduler()
+    _token_scheduler_wakeup.set()
+    return jsonify({
+        "status": "configured",
+        "message": message,
+        "scheduled_time": TOKEN_SCHEDULE_TIME,
+        "timezone": TOKEN_TIMEZONE,
+    })
+
+
 @app.route("/api/generate-token", methods=["POST"])
 def generate_token_route():
     """Generate a fresh Dhan access token from PIN + TOTP and save it to .env."""
@@ -146,15 +389,25 @@ def generate_token_route():
         return jsonify({"status": "error", "error": "PIN and TOTP are required"}), 400
 
     init_client()
+    previous_token = client.access_token
     try:
         token = client.generate_access_token(pin, totp)
         valid, message = client.verify_access_token()
+        if not valid:
+            with client._auth_lock:
+                client.access_token = previous_token
+                client.session.headers.update({"access-token": previous_token})
+            return jsonify({"status": "error", "error": f"Token verification failed: {message}"}), 502
         save_access_token(token)
-        return jsonify({"status": "ok", "valid": valid, "message": message})
+        os.environ["DHAN_ACCESS_TOKEN"] = token
+        return jsonify({"status": "ok", "valid": True, "message": message})
     except Exception as e:
-        # Never log the PIN or TOTP themselves.
-        logger.error(f"Token generation failed: {e}")
-        return jsonify({"status": "error", "error": str(e)}), 400
+        with client._auth_lock:
+            client.access_token = previous_token
+            client.session.headers.update({"access-token": previous_token})
+        # Exception messages may contain request details; never log auth request URLs.
+        logger.error("Manual token generation failed (%s)", type(e).__name__)
+        return jsonify({"status": "error", "error": "Token generation failed; check the credentials and Dhan service status."}), 400
 
 
 @app.route("/api/token-status")
@@ -166,21 +419,33 @@ def token_status_route():
 
 
 def _download_loop(progress_callback):
-    """Run full download in a background thread."""
+    """Run continuously through remaining phases until stopped or complete."""
     global DOWNLOAD_RUNNING
     try:
-        symbols_downloaded = client.download_5year_equity_1min(
-            progress_callback=progress_callback
-        )
-        symbols_downloaded += client.download_5year_rolling_expiry(
-            progress_callback=progress_callback
-        )
+        client.download_5year_equity_1min(progress_callback=progress_callback)
+        if not is_stop_requested():
+            client.download_5year_rolling_expiry(progress_callback=progress_callback)
+        stopped = is_stop_requested()
+        current = client.get_download_state()
         client._update_download_state(
-            "complete", symbols_downloaded,
-            symbols_downloaded, running=False
+            current.get("current_phase", 0),
+            current.get("downloaded_count", 0),
+            current.get("total_count", 0),
+            running=False,
+            run_status="stopped" if stopped else "complete",
+            current_symbol=None,
+            last_error=None,
         )
     except Exception as e:
-        logger.error(f"Download failed: {e}")
+        logger.error("Download failed (%s)", type(e).__name__)
+        current = client.get_download_state()
+        client._update_download_state(
+            current.get("current_phase", 0),
+            current.get("downloaded_count", 0),
+            current.get("total_count", 0),
+            running=False, run_status="error",
+            last_error=type(e).__name__, current_symbol=None,
+        )
     finally:
         DOWNLOAD_RUNNING = False
 
@@ -189,7 +454,7 @@ def _download_loop(progress_callback):
 def start_download_route():
     """Start the phased download process in the background."""
     global download_thread, DOWNLOAD_RUNNING
-    if DOWNLOAD_RUNNING and download_thread is not None and download_thread.is_alive():
+    if download_thread is not None and download_thread.is_alive():
         return jsonify({"status": "already_running"})
 
     init_client()
@@ -227,6 +492,13 @@ def start_download_route():
             "completed": completed,
         })
 
+    previous_state = client.get_download_state()
+    client._update_download_state(
+        previous_state.get("current_phase", 0),
+        previous_state.get("downloaded_count", 0),
+        previous_state.get("total_count", len(symbols)),
+        running=True, run_status="running", last_error=None,
+    )
     DOWNLOAD_RUNNING = True
     download_thread = threading.Thread(
         target=_download_loop, args=(progress_callback,), daemon=True
@@ -240,10 +512,9 @@ def start_download_route():
 def stop_download_route():
     """Stop the running download."""
     set_stop_requested(True)
-    global DOWNLOAD_RUNNING
     if download_thread is not None and download_thread.is_alive():
-        DOWNLOAD_RUNNING = False
-    return jsonify({"status": "stop_requested"})
+        return jsonify({"status": "stop_requested"})
+    return jsonify({"status": "stopped"})
 
 
 @app.route("/api/status")
@@ -253,6 +524,7 @@ def status():
     state = client.get_download_state()
     running = DOWNLOAD_RUNNING and download_thread is not None and download_thread.is_alive()
     state["running"] = running
+    state["stop_requested"] = is_stop_requested() and running
     state["heartbeat"] = get_heartbeat(running)
     state["date_progress"] = get_date_progress(state)
     phases = list_phase_files()

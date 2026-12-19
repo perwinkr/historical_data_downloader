@@ -2,5 +2,6 @@ flask
 flask-cors
 requests
 python-dotenv
+pyotp
 tqdm
 gunicorn

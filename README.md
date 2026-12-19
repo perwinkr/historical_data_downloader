@@ -1,6 +1,6 @@
 # Dhan Historical Data Downloader
 
-A Flask application that downloads 5 years of 1-minute equity data and rolling expiry data from the Dhan API, providing phased download links for incremental access.
+A Flask application that downloads Dhan equity and rolling-expiry data into phased CSV files, automatically advances between phases, and resumes symbol-by-symbol after Stop/Start. A daily token scheduler refreshes the Dhan access token at 11:00 PM Asia/Kolkata.
 
 ## Architecture
 
@@ -8,8 +8,8 @@ The application works in phases to manage memory and bandwidth constraints:
 
 1. **Phase-based downloading**: Data is downloaded in chunks (phases) of configurable symbol counts
 2. **After each phase**: The downloaded data is saved and a downloadable link is generated
-3. **User confirmation**: User downloads the phase and confirms completion
-4. **Continues**: Application proceeds to the next phase until all data is downloaded
+3. **Automatic progression**: The application proceeds to the next phase without waiting for confirmation
+4. **Resumable checkpoints**: Each symbol result is saved so Stop/Start resumes at the first unfinished symbol
 
 This approach is optimized for:
 - **4GB RAM**: Each phase loads a manageable subset of symbols
@@ -86,22 +86,19 @@ docker run -d \
 
 ## Usage
 
-1. **Access the UI**: Open `http://localhost:5000` in your browser
-2. **Start download**: Click "Start Download" to begin the phased download process
-3. **Monitor progress**: The UI shows:
-   - Current phase number
-   - Progress bar (downloaded/total symbols)
-   - List of completed phases with download links
-4. **Download phases**: Each phase generates a downloadable JSON link
-5. **Confirm completion**: After each phase, the user confirms the file is downloaded
-6. **Continue**: Application automatically proceeds to the next phase
+1. **Access the UI**: Open the application in a browser over HTTPS.
+2. **Configure daily token generation**: Enter the Dhan client ID, PIN, and TOTP secret seed (Base32 setup key, not the current 6-digit code). The app verifies the setup immediately and stores the credentials in the VPS `.env` file with mode 0600. These secrets are plaintext at rest with filesystem access restricted; never commit or share the `.env` file.
+3. **Start download**: Click "Start / Resume Download". The downloader proceeds automatically through phases.
+4. **Monitor progress**: The UI displays token schedule status, heartbeat, current symbol, progress, and CSV links.
+5. **Stop/resume**: Stop is graceful. Start resumes from saved symbol checkpoints; successful symbols and completed phases are not downloaded again.
+6. **Daily token refresh**: Once configured, a fresh TOTP-based access token is generated and verified daily at 11:00 PM Asia/Kolkata, whether or not a download is active.
 
 ## Phase Structure
 
-- **Equity phases**: Process ~50 symbols per phase (downloading 5 years of 1-min data)
-- **Expiry phases**: Process ~30 symbols per phase (downloading rolling expiry data)
-- **Download links**: `/download/equity/phase/{num}` and `/download/expiry/phase/{num}`
-- **State persistence**: Download state is saved to `phases/download_state.json`
+- **Equity phases**: Process ~50 symbols per phase (5-year daily candles; Dhan does not provide 5-year 1-minute equity history)
+- **Expiry phases**: Process ~30 symbols per phase (rolling expired-options data, subject to Dhan API availability)
+- **Download links**: `/download/equity/phase/{num}` and `/download/expiry/phase/{num}` serve CSV
+- **State persistence**: Progress and completed phases are saved to `data/phases/download_state.json`; per-symbol JSONL checkpoints support resume
 
 ## Configuration
 
@@ -111,7 +108,10 @@ Edit `.env` to configure:
 |---|---|---|
 | `DHAN_CLIENT_ID` | — | Dhan API client ID |
 | `DHAN_CLIENT_SECRET` | — | Dhan API client secret |
-| `DHAN_ACCESS_TOKEN` | — | Dhan API access token |
+| `DHAN_ACCESS_TOKEN` | — | Dhan API access token, refreshed by scheduler |
+| `DHAN_AUTO_TOKEN_PIN` | UI setup | PIN stored on VPS for daily token generation |
+| `DHAN_TOTP_SECRET` | UI setup | Base32 authenticator seed stored on VPS |
+| `DHAN_AUTO_TOKEN_ENABLED` | `false` | Enables 11:00 PM Asia/Kolkata token scheduler |
 | `PHASE_SIZE_MB` | `100` | Target size per phase in MB |
 | `MAX_CONCURRENT_DOWNLOADS` | `2` | Max parallel API requests |
 | `EQUITY_SYMBOLS` | — | Comma-separated list of symbols (optional; auto-detected if empty) |
@@ -122,22 +122,15 @@ Edit `.env` to configure:
 |---|---|---|
 | `/` | GET | Main UI |
 | `/api/status` | GET | Current download status and phase links |
-| `/api/start-download` | POST | Start the full 5-year data download |
+| `/api/start-download` | POST | Start/resume the continuous data download |
+| `/api/stop-download` | POST | Gracefully stop and checkpoint the download |
+| `/api/token-automation` | GET/POST | Configure or inspect daily token generation (secrets never returned) |
 | `/download/equity/phase/{num}` | GET | Download equity phase data |
 | `/download/expiry/phase/{num}` | GET | Download expiry phase data |
 
 ## Data Format
 
-Downloaded data is saved as JSON files with the following structure per symbol:
-
-```json
-[
-  {
-    "symbol": "RELIANCE",
-    "data": { ... historical OHLCV data ... }
-  }
-]
-```
+Completed phase files are CSVs with one row per candle and columns such as `symbol`, `date`, `open`, `high`, `low`, `close`, `volume`, and `timestamp`. Interrupted-phase JSONL checkpoints are internal resume files, not user downloads.
 
 ## VPS Resource Notes
 
@@ -148,8 +141,8 @@ Downloaded data is saved as JSON files with the following structure per symbol:
 
 ## Important Notes
 
-1. **Dhan API endpoints** are placeholders — implement based on official Dhan API documentation
-2. **Symbol list**: If `EQUITY_SYMBOLS` is empty, the app attempts `get_equity_symbols()` (which raises `NotImplementedError`). Configure your symbols in `.env` for immediate use.
+1. **Dhan API limits**: Five-year equity history uses daily candles; Dhan's public API does not provide five years of 1-minute equity history.
+2. **Symbol list**: If `EQUITY_SYMBOLS` is empty, the app dynamically loads and filters the Dhan scrip master for NSE EQ equities.
 3. **Rate limiting**: Be mindful of Dhan API rate limits. The app handles errors gracefully and continues on failures.
 4. **Network**: Ensure VPS has outbound internet access to api.dhan.co
 5. **Resume**: The phased approach allows resuming from any phase if the process is interrupted
