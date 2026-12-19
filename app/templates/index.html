@@ -232,7 +232,7 @@
 
         <header>
             <h1>Dhan Historical Data Downloader</h1>
-            <p>Download 5 years of 1-minute equity and rolling expiry data in phases</p>
+            <p>Download 5 years of equity and rolling expiry data as CSV</p>
         </header>
         
         <div class="status-card">
@@ -302,7 +302,7 @@
             <button class="btn btn-secondary" id="refresh-btn">Refresh Status</button>
         </div>
         
-        <div class="section-title">Downloadable Phase Data</div>
+        <div class="section-title">Downloadable Data (CSV)</div>
         <div class="phase-list" id="phase-list">
             <!-- Phases loaded dynamically -->
         </div>
@@ -384,9 +384,12 @@
                 
                 allPhases.forEach(phase => {
                     const isExpiry = phase.startsWith('expiry_');
-                    const phaseNum = phase.split('_').pop().replace('.json', '');
-                    
-                    const status = isExpiry ? 'Expiry Phase ' + phaseNum : 'Equity Phase ' + phaseNum;
+                    const phaseNum = phase.split('_').pop().replace('.csv', '');
+
+                    // Show the downloaded date range instead of an internal phase number.
+                    const range = dp ? dp.start_date + ' to ' + dp.end_date : '5-year range';
+                    const typeLabel = isExpiry ? 'Rolling expiry' : 'Equity';
+                    const status = range;
                     
                     // Determine if this phase is already confirmed by the user
                     const confirmed = state.confirmed && state.confirmed.includes(phase);
@@ -398,7 +401,7 @@
                         actionHtml = `<span class="phase-status">✓ Confirmed</span>`;
                     } else {
                         actionHtml = `
-                            <a href="download/${isExpiry ? 'expiry' : 'equity'}/phase/${phaseNum}" class="download-link" download>Download Phase ${phaseNum}</a>
+                            <a href="download/${isExpiry ? 'expiry' : 'equity'}/phase/${phaseNum}" class="download-link" download>Download CSV</a>
                             <button class="btn btn-sm btn-success confirm-phase-btn" data-phase="${phaseNum}" data-kind="${isExpiry ? 'expiry' : 'equity'}">Confirm</button>
                         `;
                     }
@@ -409,7 +412,7 @@
                     item.innerHTML = `
                         <div>
                             <span class="phase-number">${status}</span>
-                            <div class="phase-status">${downloadedSymbols} / ${totalSymbols} symbols downloaded</div>
+                            <div class="phase-status">${typeLabel} · CSV · ${downloadedSymbols} / ${totalSymbols} symbols downloaded</div>
                         </div>
                         <div>${actionHtml}</div>
                     `;
@@ -547,7 +550,7 @@
                 const response = await fetch('api/confirm-phase/' + kind + '/' + phaseNum, { method: 'POST' });
                 const data = await response.json();
                 if (data.status === 'confirmed') {
-                    showAlert('success', 'Phase ' + phaseNum + ' confirmed.');
+                    showAlert('success', 'Download confirmed — continuing.');
                 } else {
                     showAlert('error', 'Failed to confirm phase.');
                 }

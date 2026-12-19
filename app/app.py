@@ -38,9 +38,9 @@ def list_phase_files():
     phases = []
     if os.path.exists(PHASES_DIR):
         for f in os.listdir(PHASES_DIR):
-            if f.startswith("phase_") and f.endswith(".json"):
+            if f.startswith("phase_") and f.endswith(".csv"):
                 phases.append(("equity", f))
-            elif f.startswith("expiry_phase_") and f.endswith(".json"):
+            elif f.startswith("expiry_phase_") and f.endswith(".csv"):
                 phases.append(("expiry", f))
     phases.sort(key=lambda x: (x[0], _phase_sort_key(x[1])))
     return phases
@@ -100,29 +100,29 @@ def index():
 
 @app.route("/download/equity/phase/<int:phase_num>")
 def download_equity_phase(phase_num):
-    """Download a specific phase of equity data as a JSON file."""
-    phase_file = os.path.join(PHASES_DIR, f"phase_{phase_num}.json")
+    """Download a specific phase of equity data as a CSV file."""
+    phase_file = os.path.join(PHASES_DIR, f"phase_{phase_num}.csv")
     if not os.path.exists(phase_file):
         abort(404, description="Phase not found")
     return send_file(
         phase_file,
         as_attachment=True,
-        mimetype="application/json",
-        download_name=f"equity_phase_{phase_num}.json",
+        mimetype="text/csv",
+        download_name=f"equity_phase_{phase_num}.csv",
     )
 
 
 @app.route("/download/expiry/phase/<int:phase_num>")
 def download_expiry_phase(phase_num):
-    """Download a specific phase of rolling expiry data."""
-    phase_file = os.path.join(PHASES_DIR, f"expiry_phase_{phase_num}.json")
+    """Download a specific phase of rolling expiry data as a CSV file."""
+    phase_file = os.path.join(PHASES_DIR, f"expiry_phase_{phase_num}.csv")
     if not os.path.exists(phase_file):
         abort(404, description="Expiry phase not found")
     return send_file(
         phase_file,
         as_attachment=True,
-        mimetype="application/json",
-        download_name=f"expiry_phase_{phase_num}.json",
+        mimetype="text/csv",
+        download_name=f"expiry_phase_{phase_num}.csv",
     )
 
 

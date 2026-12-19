@@ -3,7 +3,7 @@
 Project: Dhan Historical Data Downloader (Python/Flask)
 
 ## Overview
-A Flask application that downloads Dhan market data in phases and exposes each completed phase as a downloadable JSON link. The download **waits for the user to download a phase and click Confirm** before starting the next phase. It runs on an Ubuntu VPS behind nginx with HTTPS and HTTP Basic Auth.
+A Flask application that downloads Dhan market data in phases and exposes each completed phase as a downloadable CSV link (labelled by the covered date range, not by phase number). The download **waits for the user to download a phase and click Confirm** before starting the next phase. It runs on an Ubuntu VPS behind nginx with HTTPS and HTTP Basic Auth.
 
 ### Target vs. API reality (fit assessment)
 The original target was "5 years of 1-minute data for all equity stocks + 5 years of rolling expiry data". Dhan's public API does not serve 5 years of 1-minute equity candles:
@@ -47,7 +47,7 @@ The implementation therefore keeps the requested **phase + confirmation workflow
 - `POST /api/stop-download` — sets global stop flag; loops check it between symbols and while waiting.
 - `POST /api/confirm-phase/<kind>/<n>` — sets the phase `threading.Event` and appends the phase key to persisted `confirmed`.
 - `GET /api/status` — returns state + phase list + `date_progress` derived from confirmed phase count, plus `heartbeat` (`state`: idle/active/waiting/stalled, `last_activity` ISO timestamp, `seconds_ago`, current symbol, waiting phase).
-- `GET /download/<kind>/phase/<n>` — streams the phase JSON file.
+- `GET /download/<kind>/phase/<n>` — streams the phase CSV file (`text/csv`).
 - Phase key format: `equity_<n>` / `expiry_<n>`.
 
 ## Event model
@@ -62,7 +62,7 @@ The implementation therefore keeps the requested **phase + confirmation workflow
 - **Persisted**:
   - `app/.env` — credentials and `DHAN_API_BASE_URL=https://api.dhan.co/v2`; token written atomically via `save_access_token()`.
   - `app/data/phases/download_state.json` — `current_phase`, `downloaded_count`, `total_count`, `timestamp`, `running`, `confirmed[]`.
-  - `app/data/phases/phase_N.json` / `expiry_phase_N.json` — per-phase symbol data or per-symbol error records.
+  - `app/data/phases/phase_N.csv` / `expiry_phase_N.csv` — per-phase rows (`symbol`, `date`, `open`, `high`, `low`, `close`, `volume`, `timestamp`); serialized by `write_phase_csv()` which flattens Dhan's columnar response.
   - `app/data/security_master.csv` — cached Dhan scrip master (refreshed after 24 h).
 - **Concurrency control**: `_state_lock` (RLock) guards all read/modify/write of `download_state.json`; `get_download_state()` also uses it. `_update_download_state()` copies existing state so `confirmed[]` survives each phase.
 - **Resume**: loops skip phases whose key is already in `confirmed[]` (phase file must still exist).
@@ -80,8 +80,8 @@ The implementation therefore keeps the requested **phase + confirmation workflow
 ## Phase-confirmation workflow
 1. Generate/verify token in the UI.
 2. `POST /api/start-download` → background thread.
-3. Equity phases of 50 symbols: 5-year daily candles → `phase_N.json`.
-4. Expiry phases of 30 symbols: 1-minute rolling expired-options data → `expiry_phase_N.json`.
+3. Equity phases of 50 symbols: 5-year daily candles → `phase_N.csv` (CSV rows with readable dates).
+4. Expiry phases of 30 symbols: 1-minute rolling expired-options data → `expiry_phase_N.csv`.
 5. UI shows Download + Confirm for the new phase.
 6. User downloads the file, clicks Confirm → event set, `confirmed[]` persisted.
 7. Thread continues to the next phase; already-confirmed phases are skipped after restart.

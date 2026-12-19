@@ -162,6 +162,69 @@ def save_access_token(token):
     os.replace(tmp_path, env_path)
 
 
+def _flatten_phase_rows(phase_data):
+    """Convert Dhan's columnar response into flat CSV rows."""
+    rows = []
+    for entry in phase_data:
+        symbol = entry.get("symbol", "")
+        if "error" in entry:
+            rows.append({"symbol": symbol, "error": str(entry["error"])})
+            continue
+        data = entry.get("data")
+        if isinstance(data, dict):
+            arrays = {k: v for k, v in data.items() if isinstance(v, list)}
+            if arrays:
+                count = max(len(v) for v in arrays.values())
+                for i in range(count):
+                    row = {"symbol": symbol}
+                    for key, values in arrays.items():
+                        row[key] = values[i] if i < len(values) else ""
+                    for key, value in data.items():
+                        if not isinstance(value, list):
+                            row[key] = value
+                    if "timestamp" in row:
+                        try:
+                            row["date"] = datetime.fromtimestamp(
+                                float(row["timestamp"])).strftime("%Y-%m-%d %H:%M:%S")
+                        except (ValueError, TypeError, OSError):
+                            row["date"] = ""
+                    rows.append(row)
+                continue
+            row = {"symbol": symbol}
+            for key, value in data.items():
+                row[key] = json.dumps(value) if isinstance(value, (list, dict)) else value
+            rows.append(row)
+        elif isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict):
+                    row = {"symbol": symbol}
+                    row.update(item)
+                    rows.append(row)
+                else:
+                    rows.append({"symbol": symbol, "value": item})
+        else:
+            rows.append({"symbol": symbol, "data": data})
+    return rows
+
+
+def write_phase_csv(phase_data, path):
+    """Write a phase's data to disk as CSV (one row per candle)."""
+    rows = _flatten_phase_rows(phase_data)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fields = []
+    for row in rows:
+        for key in row:
+            if key not in fields:
+                fields.append(key)
+    if not fields:
+        fields = ["symbol"]
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+
+
 # Phase sizes used when chunking symbols into phases
 EQUITY_PHASE_SIZE = 50
 EXPIRY_PHASE_SIZE = 30
@@ -415,10 +478,9 @@ class DhanClient:
                     phase_data.append({"symbol": symbol, "error": str(e)})
 
             # Save phase data to disk
-            phase_path = os.path.join(config.PHASES_DIR, f"phase_{phase_index}.json")
+            phase_path = os.path.join(config.PHASES_DIR, f"phase_{phase_index}.csv")
             os.makedirs(config.PHASES_DIR, exist_ok=True)
-            with open(phase_path, "w") as f:
-                json.dump(phase_data, f, default=str)
+            write_phase_csv(phase_data, phase_path)
             update_heartbeat()
 
             # Wait for user confirmation that this phase's file was downloaded
@@ -492,10 +554,9 @@ class DhanClient:
                     phase_data.append({"symbol": symbol, "error": str(e)})
 
             # Save phase data
-            phase_path = os.path.join(config.PHASES_DIR, f"expiry_phase_{phase_index}.json")
+            phase_path = os.path.join(config.PHASES_DIR, f"expiry_phase_{phase_index}.csv")
             os.makedirs(config.PHASES_DIR, exist_ok=True)
-            with open(phase_path, "w") as f:
-                json.dump(phase_data, f, default=str)
+            write_phase_csv(phase_data, phase_path)
             update_heartbeat()
 
             # Wait for user confirmation that this phase's file was downloaded
