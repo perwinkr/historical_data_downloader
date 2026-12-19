@@ -530,6 +530,28 @@ def stop_download_route():
     return jsonify({"status": "stopped"})
 
 
+DATASET_LABELS = {
+    "equity_daily": "5-year equity historical data (Daily OHLCV)",
+    "equity_1m": "5-year equity 1-minute historical data (OHLCV + OI)",
+    "rolling_options_1m_oi": "Rolling expired-options 1-minute data (OI)",
+}
+
+
+def describe_current_download(state, running):
+    """Return a human-readable label for what the worker is downloading now."""
+    if not running:
+        return "Idle"
+    kind = str(state.get("current_kind") or "")
+    if kind in DATASET_LABELS:
+        label = DATASET_LABELS[kind]
+    elif kind.startswith("equity_1m_w"):
+        label = DATASET_LABELS["equity_1m"]
+        label += " — window " + kind.split("_w")[-1]
+    else:
+        label = "Starting / preparing download"
+    return label
+
+
 @app.route("/api/status")
 def status():
     """Get current download status."""
@@ -540,6 +562,7 @@ def status():
     state["stop_requested"] = is_stop_requested() and running
     state["heartbeat"] = get_heartbeat(running)
     state["date_progress"] = get_date_progress(state)
+    state["current_download"] = describe_current_download(state, running)
     downloads = list_download_files()
     return jsonify({"state": state, "downloads": downloads})
 

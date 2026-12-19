@@ -49,7 +49,7 @@ The implementation attempts five-year 1-minute equity coverage in 90-day windows
 - `GET /api/token-status` — calls `/v2/profile` → `{valid, message}`.
 - `POST /api/start-download` — verifies token, resolves symbols, starts/resumes background thread; returns `400` for an invalid token.
 - `POST /api/stop-download` — sets global stop flag; the in-flight API call is allowed to finish/checkpoint, then the thread exits.
-- `GET /api/status` — returns state + published download metadata + `date_progress` and heartbeat.
+- `GET /api/status` — returns state + published download metadata + `date_progress`, heartbeat, and `current_download` (a human-readable label such as "5-year equity 1-minute historical data (OHLCV + OI) — window 3") so the UI states exactly what is downloading.
 - `GET /download/files/<filename>` — serves only manifest-listed export CSVs (`text/csv`).
 
 ## Event model

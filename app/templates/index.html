@@ -268,6 +268,10 @@
                 <span id="status-badge" class="status-badge stopped">Stopped</span>
             </div>
             <div class="status-row">
+                <span class="status-label">Downloading:</span>
+                <span id="current-download" class="status-value">Idle</span>
+            </div>
+            <div class="status-row">
                 <span class="status-label">Heartbeat:</span>
                 <span class="status-value"><span id="heartbeat-dot" class="heartbeat-dot"></span><span id="heartbeat-text">Idle</span></span>
             </div>
@@ -350,6 +354,10 @@
                     badge.textContent = 'Stopped';
                     badge.className = 'status-badge stopped';
                 }
+
+                // What is being downloaded right now (daily / 1-minute / OI)
+                document.getElementById('current-download').textContent =
+                    state.current_download || (running ? 'Preparing…' : 'Idle');
 
                 // Heartbeat: live proof that the download thread is working
                 const hb = state.heartbeat || {};
