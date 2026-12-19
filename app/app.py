@@ -252,6 +252,28 @@ def list_download_files():
     return sorted(available, key=lambda item: item.get("filename", ""))
 
 
+def _deleted_exports():
+    path = os.path.join(EXPORTS_DIR, "deleted_exports.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return set(data) if isinstance(data, list) else set()
+    except (OSError, ValueError):
+        return set()
+
+
+def _record_deleted_export(filename):
+    path = os.path.join(EXPORTS_DIR, "deleted_exports.json")
+    deleted = _deleted_exports()
+    deleted.add(filename)
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(sorted(deleted), f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, path)
+
+
 def _export_internal_phases(kind, filename_prefix):
     paths = []
     if os.path.isdir(INTERNAL_DIR):
@@ -260,7 +282,30 @@ def _export_internal_phases(kind, filename_prefix):
             for name in os.listdir(INTERNAL_DIR)
             if name.startswith(filename_prefix) and name.endswith(".csv")
         ]
-    return build_download_exports(kind, paths, EXPORTS_DIR)
+    exported = build_download_exports(kind, paths, EXPORTS_DIR)
+    deleted = _deleted_exports()
+    kept = []
+    for item in exported:
+        if item.get("filename") in deleted:
+            try:
+                os.remove(os.path.join(EXPORTS_DIR, item["filename"]))
+            except FileNotFoundError:
+                pass
+        else:
+            kept.append(item)
+    if len(kept) != len(exported):
+        manifest_path = os.path.join(EXPORTS_DIR, "download_manifest.json")
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except (OSError, ValueError):
+            manifest = []
+        removed_names = {i.get("filename") for i in exported if i not in kept}
+        manifest = [i for i in manifest if i.get("filename") not in removed_names]
+        with open(manifest_path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2)
+        os.replace(manifest_path + ".tmp", manifest_path)
+    return kept
 
 
 def get_date_progress(state):
@@ -317,6 +362,35 @@ def download_data_file(filename):
     return send_from_directory(
         EXPORTS_DIR, filename, as_attachment=True, mimetype="text/csv"
     )
+
+
+@app.route("/api/delete-download", methods=["POST"])
+def delete_download_route():
+    """Delete a published export after the user confirms they downloaded it."""
+    data = request.get_json(silent=True) or {}
+    filename = str(data.get("filename", "")).strip()
+    if not filename or os.path.basename(filename) != filename or not filename.endswith(".csv"):
+        return jsonify({"status": "error", "error": "Invalid filename"}), 400
+    if filename not in {item.get("filename") for item in list_download_files()}:
+        return jsonify({"status": "error", "error": "Download file not found"}), 404
+    try:
+        os.remove(os.path.join(EXPORTS_DIR, filename))
+    except FileNotFoundError:
+        pass
+    _record_deleted_export(filename)
+    manifest_path = os.path.join(EXPORTS_DIR, "download_manifest.json")
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+        manifest = [item for item in manifest if item.get("filename") != filename]
+        with open(manifest_path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(manifest_path + ".tmp", manifest_path)
+    except (OSError, ValueError):
+        pass
+    return jsonify({"status": "deleted", "filename": filename})
 
 
 @app.route("/api/confirm-phase/<kind>/<int:phase_num>", methods=["POST"])

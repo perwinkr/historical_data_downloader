@@ -51,6 +51,7 @@ The implementation attempts five-year 1-minute equity coverage in 90-day windows
 - `POST /api/stop-download` — sets global stop flag; the in-flight API call is allowed to finish/checkpoint, then the thread exits.
 - `GET /api/status` — returns state + published download metadata + `date_progress`, heartbeat, and `current_download` (a human-readable label such as "5-year equity 1-minute historical data (OHLCV + OI) — window 3") so the UI states exactly what is downloading.
 - `GET /download/files/<filename>` — serves only manifest-listed export CSVs (`text/csv`).
+- `POST /api/delete-download` — body `{filename}`; after the user confirms download in the UI, deletes the published CSV, removes it from the manifest, and records it in `deleted_exports.json` so it is not regenerated on later runs.
 
 ## Event model
 - **Confirm endpoint**: removed; phase confirmation no longer gates progression.
@@ -66,7 +67,7 @@ The implementation attempts five-year 1-minute equity coverage in 90-day windows
   - `app/data/phases/download_state.json` — current category/phase/symbol, counts, timestamp, run status, `completed_phases[]`, and optional `confirmed[]` bookkeeping.
   - `app/data/internal/*.checkpoint.jsonl` — append-only per-symbol results, flushed/fsynced after each API result; errors are retried on resume, successes are skipped.
   - `app/data/internal/phase_N.csv`, `intraday_wN_phase_N.csv`, `expiry_phase_N.csv` — internal per-phase rows; not exposed for download.
-  - `app/data/exports/<DATASET>_<START>_<END>_partNNN.csv` — user-facing CSVs with readable `date` and OHLCV/OI columns. `download_manifest.json` records format, timeframe, coverage, rows, and file sizes.
+  - `app/data/exports/<DATASET>_<START>_<END>_partNNN.csv` — user-facing CSVs with readable `date` and OHLCV/OI columns. `download_manifest.json` records format, timeframe, coverage, rows, and file sizes. `deleted_exports.json` records filenames confirming user download/deletion so they are not regenerated from internal phases.
   - `app/data/phases/token_scheduler_state.json` — last scheduled attempt date/result only; no secrets.
   - `app/data/security_master.csv` — cached Dhan scrip master (refreshed after 24 h).
 - **Concurrency control**: `_state_lock` guards atomic `download_state.json` updates; the single download thread owns each JSONL checkpoint. `DhanClient._auth_lock` prevents requests from racing token header rotation.
@@ -90,7 +91,7 @@ The implementation attempts five-year 1-minute equity coverage in 90-day windows
 4. The 5-year daily equity dataset and the 5-year 1-minute equity dataset (21 consecutive 90-day windows, `oi=True`) each process 50 symbols per internal phase. The 1-minute export filename is `NSE_EQ_1MIN_OHLCV_OI_...` and includes `open_interest`. Rolling-option OI is only probed at the end of the run and is not part of the active exports.
 5. Completed internal phases are merged into user-facing CSV exports named `<DATASET>_<START_DATE>_<END_DATE>_partNNN.csv`, e.g. `NSE_EQ_1MIN_OHLCV_2021-12-20_2026-12-18_part001.csv`; the filename states format/coverage, not phase numbers. `build_download_exports()` targets 300 MB and caps parts at 500 MB, with smaller final parts when necessary.
 6. Each symbol result is appended and fsynced to an internal JSONL checkpoint. A graceful Stop waits for the current API call, saves the result, and exits.
-7. Start/Resume skips complete datasets/phases and successful symbols in an interrupted phase; failed symbols are retried. Internal phases and checkpoints live under `data/internal/`; published CSVs and `download_manifest.json` live under `data/exports/`.
+7. Start/Resume skips complete datasets/phases and successful symbols in an interrupted phase; failed symbols are retried. Internal phases and checkpoints live under `data/internal/`; published CSVs, `download_manifest.json`, and `deleted_exports.json` live under `data/exports/`. Each published CSV has a "Downloaded — Delete" button: after the user confirms they saved the file, the API deletes it and records the name so future export rebuilds skip it.
 8. The task ends when all enabled datasets are complete or the user requests Stop.
 
 ## Audit fixes applied

@@ -422,12 +422,19 @@
                     info.className = 'phase-status';
                     info.textContent = `${file.dataset} · ${file.timeframe} · ${file.coverage_start} to ${file.coverage_end} · ${sizeMb} MB · ${file.rows} rows · ${columns}`;
                     details.append(name, info);
+                    const actions = document.createElement('div');
                     const link = document.createElement('a');
                     link.href = 'download/files/' + encodeURIComponent(file.filename);
                     link.className = 'download-link';
                     link.textContent = 'Download CSV';
                     link.setAttribute('download', file.filename);
-                    item.append(details, link);
+                    const removeBtn = document.createElement('button');
+                    removeBtn.className = 'btn btn-sm btn-danger delete-download-btn';
+                    removeBtn.textContent = 'Downloaded — Delete';
+                    removeBtn.setAttribute('data-filename', file.filename);
+                    removeBtn.title = 'Confirm you have downloaded this file; it will be deleted from the server.';
+                    actions.append(link, removeBtn);
+                    item.append(details, actions);
                     phaseList.appendChild(item);
                 });
 
@@ -620,6 +627,31 @@
         document.getElementById('generate-token-btn').addEventListener('click', generateToken);
         document.getElementById('check-token-btn').addEventListener('click', checkToken);
         document.getElementById('configure-token-automation-btn').addEventListener('click', configureTokenAutomation);
+
+        document.getElementById('phase-list').addEventListener('click', async function (e) {
+            const btn = e.target.closest('.delete-download-btn');
+            if (!btn) return;
+            const filename = btn.getAttribute('data-filename');
+            if (!window.confirm('Confirm you have downloaded this file. It will be deleted from the server and will not be regenerated. Continue?')) return;
+            btn.disabled = true;
+            btn.textContent = 'Deleting…';
+            try {
+                const response = await fetch('api/delete-download', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ filename: filename })
+                });
+                const data = await response.json();
+                if (response.ok && data.status === 'deleted') {
+                    showAlert('success', 'Confirmed. ' + filename + ' has been deleted from the server.');
+                } else {
+                    showAlert('error', data.error || 'Could not delete the file.');
+                }
+            } catch (err) {
+                showAlert('error', 'Could not reach the server.');
+            }
+            await loadStatus();
+        });
 
     </script>
 </body>
