@@ -69,6 +69,30 @@ def wait_for_phase_confirmation(phase_key):
         event.wait(0.5)
 
 
+def save_access_token(token):
+    """Persist a newly generated access token to the app's .env file."""
+    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    with open(env_path, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+
+    updated = False
+    out = []
+    for line in lines:
+        if line.strip().startswith("DHAN_ACCESS_TOKEN="):
+            out.append(f"DHAN_ACCESS_TOKEN={token}\n")
+            updated = True
+        else:
+            out.append(line)
+    if not updated:
+        out.append(f"DHAN_ACCESS_TOKEN={token}\n")
+
+    tmp_path = env_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.writelines(out)
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, env_path)
+
+
 # Phase sizes used when chunking symbols into phases
 EQUITY_PHASE_SIZE = 50
 EXPIRY_PHASE_SIZE = 30
@@ -83,9 +107,12 @@ class DhanClient:
         self.access_token = access_token
         self.base_url = base_url.rstrip("/")
         self.session = requests.Session()
+        # Dhan requires these headers on every API request (not Bearer auth).
         self.session.headers.update({
-            "Authorization": f"Bearer {access_token}",
+            "access-token": access_token,
+            "client-id": client_id,
             "Content-Type": "application/json",
+            "Accept": "application/json",
         })
 
     def _request(self, method, endpoint, **kwargs):
@@ -99,22 +126,54 @@ class DhanClient:
             logger.error(f"API request failed: {e}")
             raise
 
-    def generate_access_token(self, user_id, password, two_factor_auth):
-        """Generate access token using credentials."""
-        endpoint = "/oauth2/token"
-        payload = {
-            "client_id": self.client_id,
-            "client_secret": self.client_secret,
-            "user_id": user_id,
-            "password": password,
-            "two_factor_auth": two_factor_auth,
+    def generate_access_token(self, pin, totp):
+        """Generate a fresh Dhan access token using the account PIN and TOTP.
+
+        PIN/TOTP are used only for this request and are never persisted or logged.
+        """
+        url = "https://auth.dhan.co/app/generateAccessToken"
+        params = {
+            "dhanClientId": self.client_id,
+            "pin": pin,
+            "totp": totp,
         }
-        result = self._request("POST", endpoint, json=payload)
-        self.access_token = result.get("access_token", "")
+        try:
+            # Use a plain request: the API session carries the old token, which
+            # the auth endpoint must not receive.
+            response = requests.post(url, params=params, timeout=30)
+            result = response.json()
+        except (requests.exceptions.RequestException, ValueError) as e:
+            raise RuntimeError(f"Could not contact Dhan token service: {e}") from e
+
+        if response.status_code != 200:
+            message = result.get("errorMessage") or result.get("remarks") or str(result)
+            raise RuntimeError(f"Dhan rejected the PIN/TOTP: {message}")
+
+        token = result.get("accessToken") or result.get("access_token")
+        if not token:
+            raise RuntimeError("Dhan did not return an access token")
+
+        self.access_token = token
         self.session.headers.update({
-            "Authorization": f"Bearer {self.access_token}",
+            "access-token": token,
+            "client-id": self.client_id,
         })
-        return self.access_token
+        return token
+
+    def verify_access_token(self):
+        """Return (is_valid, message) by calling Dhan's /profile endpoint."""
+        try:
+            response = self.session.get(f"{self.base_url}/profile", timeout=30)
+        except requests.exceptions.RequestException as e:
+            return False, f"Could not reach Dhan: {e}"
+        if response.status_code == 200:
+            return True, "Token is valid"
+        try:
+            result = response.json()
+            message = result.get("errorMessage") or result.get("errorCode") or str(result)
+        except ValueError:
+            message = response.text[:200]
+        return False, str(message)
 
     def get_equity_symbols(self):
         """Get list of all equity stock symbols.

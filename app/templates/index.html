@@ -190,15 +190,41 @@
             font-weight: 600;
             margin: 24px 0 8px;
         }
+
+        .token-input {
+            padding: 10px 12px;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            font-size: 0.9rem;
+        }
     </style>
 </head>
 <body>
     <div class="container">
+        <div id="status"></div>
+
         <header>
             <h1>Dhan Historical Data Downloader</h1>
             <p>Download 5 years of 1-minute equity and rolling expiry data in phases</p>
         </header>
         
+        <div class="status-card">
+            <div class="status-row">
+                <span class="status-label">Dhan API token:</span>
+                <span id="token-status" class="status-value">Checking...</span>
+            </div>
+            <p style="font-size: 0.8rem; color: var(--muted); margin: 8px 0;">
+                Generate a fresh token with your Dhan PIN and the 6-digit code from your authenticator app.
+                Your PIN is never stored.
+            </p>
+            <div class="controls" style="margin: 8px 0 0 0;">
+                <input type="password" id="token-pin" class="token-input" placeholder="Dhan PIN" autocomplete="off">
+                <input type="text" id="token-totp" class="token-input" placeholder="6-digit TOTP" inputmode="numeric" maxlength="6" autocomplete="off">
+                <button class="btn btn-primary" id="generate-token-btn">Generate Token</button>
+                <button class="btn btn-secondary" id="check-token-btn">Check Token</button>
+            </div>
+        </div>
+
         <div class="status-card">
             <div class="status-row">
                 <span class="status-label">Status:</span>
@@ -264,7 +290,7 @@
         
         async function loadStatus() {
             try {
-                const response = await fetch('/api/status');
+                const response = await fetch('api/status');
                 const data = await response.json();
                 const state = data.state || {};
                 running = !!state.running;
@@ -326,7 +352,7 @@
                         actionHtml = `<span class="phase-status">✓ Confirmed</span>`;
                     } else {
                         actionHtml = `
-                            <a href="/download/${isExpiry ? 'expiry' : 'equity'}/phase/${phaseNum}" class="download-link" download>Download Phase ${phaseNum}</a>
+                            <a href="download/${isExpiry ? 'expiry' : 'equity'}/phase/${phaseNum}" class="download-link" download>Download Phase ${phaseNum}</a>
                             <button class="btn btn-sm btn-success confirm-phase-btn" data-phase="${phaseNum}" data-kind="${isExpiry ? 'expiry' : 'equity'}">Confirm</button>
                         `;
                     }
@@ -367,7 +393,7 @@
             btn.disabled = true;
             btn.textContent = 'Starting...';
             try {
-                const response = await fetch('/api/start-download', { method: 'POST' });
+                const response = await fetch('api/start-download', { method: 'POST' });
                 const data = await response.json();
                 if (data.status === 'started') {
                     showAlert('success', 'Download started. It will proceed in the background.');
@@ -382,7 +408,7 @@
         
         async function stopDownload() {
             try {
-                const response = await fetch('/api/stop-download', { method: 'POST' });
+                const response = await fetch('api/stop-download', { method: 'POST' });
                 const data = await response.json();
                 if (data.status === 'stop_requested') {
                     showAlert('success', 'Stop requested. Download will terminate.');
@@ -403,8 +429,57 @@
             setTimeout(() => alertDiv.remove(), 5000);
         }
         
+        async function checkToken() {
+            const el = document.getElementById('token-status');
+            try {
+                const response = await fetch('api/token-status');
+                const data = await response.json();
+                el.textContent = data.valid ? 'Valid' : ('Invalid: ' + (data.message || 'unknown'));
+                el.style.color = data.valid ? 'var(--success)' : 'var(--danger)';
+            } catch (err) {
+                el.textContent = 'Could not check token';
+                el.style.color = 'var(--danger)';
+            }
+        }
+
+        async function generateToken() {
+            const pin = document.getElementById('token-pin').value.trim();
+            const totp = document.getElementById('token-totp').value.trim();
+            if (!pin || !totp) {
+                showAlert('error', 'Enter both your Dhan PIN and the 6-digit TOTP.');
+                return;
+            }
+            const btn = document.getElementById('generate-token-btn');
+            btn.disabled = true;
+            btn.textContent = 'Generating...';
+            try {
+                const response = await fetch('api/generate-token', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ pin: pin, totp: totp })
+                });
+                const data = await response.json();
+                if (data.status === 'ok') {
+                    showAlert('success', data.valid
+                        ? 'Token generated, saved and verified.'
+                        : 'Token generated and saved, but verification failed: ' + data.message);
+                } else {
+                    showAlert('error', 'Token generation failed: ' + (data.error || 'unknown error'));
+                }
+            } catch (err) {
+                showAlert('error', 'Token generation failed: could not reach server.');
+            } finally {
+                document.getElementById('token-pin').value = '';
+                document.getElementById('token-totp').value = '';
+                btn.disabled = false;
+                btn.textContent = 'Generate Token';
+            }
+            await checkToken();
+        }
+
         // Initial load
         loadStatus();
+        checkToken();
         
         // Polling for live status
         setInterval(loadStatus, 2000);
@@ -413,6 +488,8 @@
         document.getElementById('start-btn').addEventListener('click', startDownload);
         document.getElementById('stop-btn').addEventListener('click', stopDownload);
         document.getElementById('refresh-btn').addEventListener('click', loadStatus);
+        document.getElementById('generate-token-btn').addEventListener('click', generateToken);
+        document.getElementById('check-token-btn').addEventListener('click', checkToken);
 
         // Confirm-phase buttons via event delegation
         document.getElementById('phase-list').addEventListener('click', async function (e) {
@@ -421,7 +498,7 @@
             const phaseNum = btn.getAttribute('data-phase');
             const kind = btn.getAttribute('data-kind');
             try {
-                const response = await fetch('/api/confirm-phase/' + kind + '/' + phaseNum, { method: 'POST' });
+                const response = await fetch('api/confirm-phase/' + kind + '/' + phaseNum, { method: 'POST' });
                 const data = await response.json();
                 if (data.status === 'confirmed') {
                     showAlert('success', 'Phase ' + phaseNum + ' confirmed.');

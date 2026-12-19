@@ -9,8 +9,8 @@ from config import (DHAN_CLIENT_ID, DHAN_CLIENT_SECRET, DHAN_ACCESS_TOKEN,
                     DHAN_API_BASE_URL, DOWNLOAD_DIR, PHASES_DIR, EQUITY_DIR,
                     EXPIRY_DIR, START_DATE, END_DATE)
 from dhan_client import (DhanClient, set_stop_requested, is_stop_requested,
-                         confirm_phase_download, EQUITY_PHASE_SIZE,
-                         EXPIRY_PHASE_SIZE)
+                         confirm_phase_download, save_access_token,
+                         EQUITY_PHASE_SIZE, EXPIRY_PHASE_SIZE)
 
 app = Flask(__name__)
 client = None
@@ -133,6 +133,35 @@ def confirm_phase_route(kind, phase_num):
     phase_key = f"{kind}_{phase_num}"
     confirm_phase_download(phase_key)
     return jsonify({"status": "confirmed", "phase": phase_key})
+
+
+@app.route("/api/generate-token", methods=["POST"])
+def generate_token_route():
+    """Generate a fresh Dhan access token from PIN + TOTP and save it to .env."""
+    data = request.get_json(silent=True) or {}
+    pin = str(data.get("pin", "")).strip()
+    totp = str(data.get("totp", "")).strip()
+    if not pin or not totp:
+        return jsonify({"status": "error", "error": "PIN and TOTP are required"}), 400
+
+    init_client()
+    try:
+        token = client.generate_access_token(pin, totp)
+        valid, message = client.verify_access_token()
+        save_access_token(token)
+        return jsonify({"status": "ok", "valid": valid, "message": message})
+    except Exception as e:
+        # Never log the PIN or TOTP themselves.
+        logger.error(f"Token generation failed: {e}")
+        return jsonify({"status": "error", "error": str(e)}), 400
+
+
+@app.route("/api/token-status")
+def token_status_route():
+    """Check whether the currently stored Dhan token is still valid."""
+    init_client()
+    valid, message = client.verify_access_token()
+    return jsonify({"valid": valid, "message": message})
 
 
 def _download_loop(progress_callback):

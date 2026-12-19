@@ -1,17 +1,18 @@
-import multiprocessing
-
-# Gunicorn config for production on 4GB RAM VPS
-bind = "0.0.0.0:5000"
-workers = multiprocessing.cpu_count() * 2 + 1
-worker_class = "sync"
+# Gunicorn config for production on a small VPS.
+# The app keeps download state, the stop flag and phase-confirmation events in
+# process memory, so it must run as a SINGLE worker. Threads handle concurrent
+# HTTP requests while sharing that state.
+# Only nginx (on the same VPS) talks to the app; public access is via nginx
+# with HTTP Basic Auth. Binding to localhost prevents bypassing that login.
+bind = "127.0.0.1:5000"
+workers = 1
+worker_class = "gthread"
+threads = 8
 worker_connections = 1000
 timeout = 300
 keepalive = 5
 max_requests = 1000
 max_requests_jitter = 50
-
-# Memory management for 4GB RAM
-worker_memory_limit_mb = 500
 preload_app = True
 
 # Logging
