@@ -232,6 +232,17 @@ def append_phase_checkpoint(path, entry):
         os.fsync(f.fileno())
 
 
+def rolling_oi_probe(client, symbol, from_date, to_date):
+    """Return (ok, diagnostic) for an expired-options request without logging payload data."""
+    try:
+        result = client.download_rolling_expiry_data(symbol, from_date, to_date)
+        client._check_api_result(result)
+        return True, "accepted"
+    except Exception as exc:
+        response = getattr(exc, "response", None)
+        return False, f"http_{getattr(response, 'status_code', 'transport_error')}"
+
+
 def build_download_exports(kind, phase_paths, output_dir):
     """Merge completed internal phases into descriptive, size-bounded CSVs."""
     datasets = {
@@ -242,10 +253,10 @@ def build_download_exports(kind, phase_paths, output_dir):
             "contains_oi": False,
         },
         "equity_1m": {
-            "prefix": "NSE_EQ_1MIN_OHLCV",
-            "label": "NSE equity · 1-minute OHLCV",
+            "prefix": "NSE_EQ_1MIN_OHLCV_OI",
+            "label": "NSE equity · 1-minute OHLCV + OI",
             "timeframe": "1 minute",
-            "contains_oi": False,
+            "contains_oi": True,
         },
         "rolling_options_1m_oi": {
             "prefix": "ROLLING_OPTIONS_1MIN_OI",
@@ -325,7 +336,7 @@ def build_download_exports(kind, phase_paths, output_dir):
                 source_fields = reader.fieldnames or []
                 preferred = [
                     "symbol", "date", "open", "high", "low", "close",
-                    "volume", "oi", "spot", "timestamp",
+                    "volume", "open_interest", "oi", "spot", "timestamp",
                 ]
                 candidate = [name for name in preferred if name in source_fields]
                 candidate.extend(name for name in source_fields if name not in candidate and name != "error")
@@ -550,14 +561,14 @@ class DhanClient:
             # symbols in a few seconds.
             time.sleep(config.REQUEST_DELAY)
 
-    def download_intraday_data(self, symbol, from_date, to_date, interval=1):
-        """Download recent minute candles (Dhan limits this endpoint to 5 days)."""
+    def download_intraday_data(self, symbol, from_date, to_date, interval=1, oi=False):
+        """Download minute candles (supported dates are requested in 90-day chunks)."""
         payload = {
             "securityId": self._security_id(symbol),
             "exchangeSegment": "NSE_EQ",
             "instrument": "EQUITY",
             "interval": interval,
-            "oi": False,
+            "oi": oi,
             "fromDate": from_date,
             "toDate": to_date,
         }
@@ -568,19 +579,21 @@ class DhanClient:
         finally:
             time.sleep(config.REQUEST_DELAY)
 
-    def download_rolling_expiry_data(self, symbol, expiry_date, timeframe="1minute"):
-        """Download rolling expired-options candles including OI fields."""
+    def download_rolling_expiry_data(self, symbol, from_date, to_date,
+                                     expiry_flag="WEEK", expiry_code=1,
+                                     instrument="OPTSTK"):
+        """Download rolling expired-options candles including OI (max 30 days/call)."""
         payload = {
             "securityId": self._security_id(symbol),
             "exchangeSegment": "NSE_FNO",
-            "instrument": "OPTSTK",
-            "expiryFlag": "MONTH",
-            "expiryCode": 1,
+            "instrument": instrument,
+            "expiryFlag": expiry_flag,
+            "expiryCode": expiry_code,
             "strike": "ATM",
             "drvOptionType": "CALL",
             "requiredData": ["open", "high", "low", "close", "volume", "oi", "spot"],
-            "fromDate": config.START_DATE,
-            "toDate": config.END_DATE,
+            "fromDate": from_date,
+            "toDate": to_date,
             "interval": 1,
         }
         try:
@@ -741,7 +754,7 @@ class DhanClient:
             total += self._download_phased(
                 f"equity_1m_w{idx}", symbols, EQUITY_PHASE_SIZE,
                 lambda symbol, ws=window_start, we=window_end: self.download_intraday_data(
-                    symbol, ws.isoformat(), we.isoformat(), 1
+                    symbol, ws.isoformat(), we.isoformat(), 1, oi=True
                 ),
                 progress_callback,
             )

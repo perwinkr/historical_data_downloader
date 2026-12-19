@@ -13,6 +13,7 @@ from config import (DHAN_CLIENT_ID, DHAN_CLIENT_SECRET, DHAN_ACCESS_TOKEN,
 from dhan_client import (DhanClient, set_stop_requested, is_stop_requested,
                          confirm_phase_download, save_access_token, save_env_values,
                          reset_heartbeat, get_heartbeat, build_download_exports,
+                         rolling_oi_probe,
                          EQUITY_PHASE_SIZE, EXPIRY_PHASE_SIZE)
 
 app = Flask(__name__)
@@ -425,6 +426,12 @@ def _download_loop(progress_callback, symbols):
             client.download_recent_equity_1min(symbols=symbols, progress_callback=progress_callback)
         if not is_stop_requested():
             intraday_exports = _export_internal_phases("equity_1m", "intraday_w")
+        oi_status = "not_attempted"
+        if not is_stop_requested():
+            ok, diagnostic = rolling_oi_probe(
+                client, "RELIANCE", config.START_DATE, config.END_DATE
+            )
+            oi_status = "available" if ok else f"unavailable_{diagnostic}"
         stopped = is_stop_requested()
         current = client.get_download_state()
         exports_present = daily_exports + intraday_exports or list_download_files()
@@ -433,11 +440,11 @@ def _download_loop(progress_callback, symbols):
             current.get("downloaded_count", 0),
             current.get("total_count", 0),
             running=False,
-            run_status="stopped" if stopped else "complete_with_oi_unavailable",
+            run_status="stopped" if stopped else "complete",
             dataset_status={
                 "equity_daily": "available" if any(x.get("kind") == "equity_daily" for x in exports_present) else "pending_resume" if stopped else "no_data",
                 "equity_1m": "available" if any(x.get("kind") == "equity_1m" for x in exports_present) else "pending_resume" if stopped else "no_data",
-                "rolling_options_1m_oi": "not_downloaded_api_request_unvalidated",
+                "rolling_options_1m_oi": oi_status,
             },
             current_symbol=None,
             last_error=None,

@@ -424,10 +424,12 @@
                 });
 
                 const datasetStatus = state.dataset_status || {};
-                const oiStatus = datasetStatus.rolling_options_1m_oi || 'not_validated';
-                document.getElementById('dataset-status').textContent =
-                    'Rolling-option OI: ' + oiStatus.replaceAll('_', ' ') +
-                    '. OI exports are withheld until Dhan returns valid data.';
+                const oiStatus = datasetStatus.rolling_options_1m_oi || 'pending';
+                const oiText = oiStatus.startsWith('available')
+                    ? 'Rolling-option OI is enabled.'
+                    : 'Rolling-option OI: ' + oiStatus.replaceAll('_', ' ') +
+                      '. 1-minute equity exports include OI via the intraday feed.';
+                document.getElementById('dataset-status').textContent = oiText;
                 
                 // Button states
                 const startBtn = document.getElementById('start-btn');
