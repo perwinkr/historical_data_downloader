@@ -1,0 +1,260 @@
+import os
+import json
+import logging
+import requests
+import config
+from datetime import datetime
+from datetime import date
+
+logger = logging.getLogger(__name__)
+
+# Global stop flag so the download loops can be interrupted via /api/stop-download
+_stop_requested = False
+
+
+def set_stop_requested(flag):
+    """Request or clear the stop flag."""
+    global _stop_requested
+    _stop_requested = flag
+
+
+def is_stop_requested():
+    """Check whether a stop has been requested."""
+    return _stop_requested
+
+
+class DhanClient:
+    """Client for Dhan API historical data download."""
+
+    def __init__(self, client_id, client_secret, access_token, base_url="https://api.dhan.co"):
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.access_token = access_token
+        self.base_url = base_url.rstrip("/")
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json",
+        })
+
+    def _request(self, method, endpoint, **kwargs):
+        """Make API request with error handling."""
+        url = f"{self.base_url}{endpoint}"
+        try:
+            response = self.session.request(method, url, timeout=30, **kwargs)
+            response.raise_for_status()
+            return response.json()
+        except requests.exceptions.RequestException as e:
+            logger.error(f"API request failed: {e}")
+            raise
+
+    def generate_access_token(self, user_id, password, two_factor_auth):
+        """Generate access token using credentials."""
+        endpoint = "/oauth2/token"
+        payload = {
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+            "user_id": user_id,
+            "password": password,
+            "two_factor_auth": two_factor_auth,
+        }
+        result = self._request("POST", endpoint, json=payload)
+        self.access_token = result.get("access_token", "")
+        self.session.headers.update({
+            "Authorization": f"Bearer {self.access_token}",
+        })
+        return self.access_token
+
+    def get_equity_symbols(self):
+        """Get list of all equity stock symbols.
+        NOTE: Placeholder — implement based on Dhan API documentation.
+        """
+        raise NotImplementedError("Implement get_equity_symbols based on Dhan API docs")
+
+    def download_historical_data(self, symbol, from_date, to_date, timeframe="1minute"):
+        """Download historical OHLC data for a symbol.
+        NOTE: Placeholder — implement based on Dhan API documentation.
+        """
+        endpoint = "/v1/historical"
+        params = {
+            "symbol": symbol,
+            "date_from": from_date,
+            "date_to": to_date,
+            "timeframe": timeframe,
+        }
+        result = self._request("GET", endpoint, params=params)
+        return result
+
+    def download_rolling_expiry_data(self, symbol, expiry_date, timeframe="1minute"):
+        """Download rolling expiry data for a symbol.
+        NOTE: Placeholder — implement based on Dhan API documentation.
+        """
+        endpoint = "/v1/rolling-expiry"
+        params = {
+            "symbol": symbol,
+            "expiry_date": expiry_date,
+            "timeframe": timeframe,
+        }
+        result = self._request("GET", endpoint, params=params)
+        return result
+
+    def _symbols_or_default(self, symbols):
+        """Resolve symbol list: explicit, config, or error."""
+        if symbols is not None:
+            return symbols
+        try:
+            return self.get_equity_symbols()
+        except NotImplementedError:
+            return config.EQUITY_SYMBOLS
+
+    def download_5year_equity_1min(self, symbols=None, progress_callback=None):
+        """Download 5 years of 1-minute equity data for all symbols in phases."""
+        symbols = self._symbols_or_default(symbols)
+        total_symbols = len(symbols)
+        start_date = config.START_DATE
+        end_date = config.END_DATE
+
+        logger.info(f"Starting 5-year equity download for {total_symbols} symbols")
+        logger.info(f"Date range: {start_date} to {end_date}")
+
+        phase_index = 0
+        downloaded_symbols = []
+
+        # Process in chunks/phases
+        phase_size = 50
+
+        for i in range(0, total_symbols, phase_size):
+            if is_stop_requested():
+                break
+            phase_symbols = symbols[i:i + phase_size]
+            phase_index += 1
+
+            phase_data = []
+            for idx, symbol in enumerate(phase_symbols):
+                if is_stop_requested():
+                    break
+                try:
+                    data = self.download_historical_data(
+                        symbol, start_date, end_date, config.TIMEFRAME
+                    )
+                    phase_data.append({"symbol": symbol, "data": data})
+                    downloaded_symbols.append(symbol)
+
+                    if progress_callback:
+                        progress_callback(
+                            phase_index,
+                            (i + idx + 1),
+                            total_symbols,
+                            symbol,
+                        )
+                except Exception as e:
+                    logger.warning(f"Failed to download data for {symbol}: {e}")
+                    phase_data.append({"symbol": symbol, "error": str(e)})
+
+            # Save phase data to disk
+            phase_path = os.path.join(config.PHASES_DIR, f"phase_{phase_index}.json")
+            os.makedirs(config.PHASES_DIR, exist_ok=True)
+            with open(phase_path, "w") as f:
+                json.dump(phase_data, f, default=str)
+
+            # Update state
+            self._update_download_state(phase_index, len(downloaded_symbols), total_symbols)
+
+            if progress_callback:
+                progress_callback(
+                    phase_index,
+                    len(downloaded_symbols),
+                    total_symbols,
+                    None,
+                    completed=True,
+                )
+
+        logger.info(f"5-year equity download complete: {len(downloaded_symbols)} symbols processed")
+        return len(downloaded_symbols)
+
+    def download_5year_rolling_expiry(self, symbols=None, progress_callback=None):
+        """Download 5 years of rolling expiry data in phases."""
+        symbols = self._symbols_or_default(symbols)
+        total_symbols = len(symbols)
+        end_date = config.END_DATE
+
+        logger.info(f"Starting 5-year rolling expiry download for {total_symbols} symbols")
+
+        phase_index = 0
+        downloaded_symbols = []
+
+        phase_size = 30
+
+        for i in range(0, total_symbols, phase_size):
+            if is_stop_requested():
+                break
+            phase_symbols = symbols[i:i + phase_size]
+            phase_index += 1
+
+            phase_data = []
+            for idx, symbol in enumerate(phase_symbols):
+                if is_stop_requested():
+                    break
+                try:
+                    data = self.download_rolling_expiry_data(
+                        symbol, end_date, config.TIMEFRAME
+                    )
+                    phase_data.append({"symbol": symbol, "data": data})
+                    downloaded_symbols.append(symbol)
+
+                    if progress_callback:
+                        progress_callback(
+                            phase_index,
+                            (i + idx + 1),
+                            total_symbols,
+                            symbol,
+                        )
+                except Exception as e:
+                    logger.warning(f"Failed to download rolling expiry for {symbol}: {e}")
+                    phase_data.append({"symbol": symbol, "error": str(e)})
+
+            # Save phase data
+            phase_path = os.path.join(config.PHASES_DIR, f"expiry_phase_{phase_index}.json")
+            os.makedirs(config.PHASES_DIR, exist_ok=True)
+            with open(phase_path, "w") as f:
+                json.dump(phase_data, f, default=str)
+
+            self._update_download_state(f"expiry_{phase_index}", len(downloaded_symbols), total_symbols)
+
+            if progress_callback:
+                progress_callback(
+                    phase_index,
+                    len(downloaded_symbols),
+                    total_symbols,
+                    None,
+                    completed=True,
+                )
+
+        logger.info(f"5-year rolling expiry download complete: {len(downloaded_symbols)} symbols")
+        return len(downloaded_symbols)
+
+    def _update_download_state(self, phase_number, downloaded_count, total_count, running=False):
+        """Persist download state for phase-based linking."""
+        state_path = os.path.join(config.PHASES_DIR, "download_state.json")
+        try:
+            current = self.get_download_state()
+        except Exception:
+            current = {"current_phase": 0, "downloaded_count": 0, "total_count": 0}
+        state = {
+            "current_phase": phase_number if isinstance(phase_number, int) else int(phase_number.split("_")[-1]) if "_" in str(phase_number) else 0,
+            "downloaded_count": downloaded_count,
+            "total_count": total_count,
+            "timestamp": datetime.now().isoformat(),
+            "running": running,
+        }
+        os.makedirs(config.PHASES_DIR, exist_ok=True)
+        with open(state_path, "w") as f:
+            json.dump(state, f, default=str)
+
+    def get_download_state(self):
+        """Get current download progress state."""
+        state_path = os.path.join(config.PHASES_DIR, "download_state.json")
+        if os.path.exists(state_path):
+            with open(state_path, "r") as f:
+                return json.load(f)
+        return {"current_phase": 0, "downloaded_count": 0, "total_count": 0, "running": False}

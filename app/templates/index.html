@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Dhan Historical Data Downloader</title>
+    <style>
+        :root {
+            --primary: #2563eb;
+            --primary-dark: #1e40af;
+            --background: #f8fafc;
+            --foreground: #1e293b;
+            --muted: #64748b;
+            --border: #e2e8f0;
+            --card: #ffffff;
+            --success: #10b981;
+            --danger: #ef4444;
+            --warning: #f59e0b;
+        }
+        
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        
+        body {
+            font-family: system-ui, -apple-system, sans-serif;
+            background: var(--background);
+            color: var(--foreground);
+            min-height: 100vh;
+            padding: 20px;
+        }
+        
+        .container { max-width: 1200px; margin: 0 auto; }
+        
+        header { 
+            background: var(--card); 
+            border: 1px solid var(--border); 
+            border-radius: 12px; 
+            padding: 24px; 
+            margin-bottom: 24px; 
+        }
+        
+        header h1 { font-size: 1.5rem; font-weight: 600; margin-bottom: 8px; }
+        header p { color: var(--muted); font-size: 0.875rem; }
+        
+        .status-card {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 16px;
+            margin-bottom: 16px;
+        }
+        
+        .status-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+            flex-wrap: wrap;
+            margin-bottom: 8px;
+        }
+        
+        .status-label { font-weight: 500; font-size: 0.95rem; }
+        .status-value { font-size: 0.875rem; color: var(--muted); }
+        
+        .status-badge {
+            display: inline-block;
+            padding: 4px 12px;
+            border-radius: 999px;
+            font-size: 0.75rem;
+            font-weight: 600;
+        }
+        
+        .status-badge.running { background: #d1fae5; color: #059669; }
+        .status-badge.stopped { background: #e2e8f0; color: var(--muted); }
+        
+        .progress-bar {
+            width: 100%;
+            height: 8px;
+            background: var(--border);
+            border-radius: 4px;
+            overflow: hidden;
+            margin: 8px 0;
+        }
+        
+        .progress-fill {
+            height: 100%;
+            background: var(--primary);
+            width: 0%;
+            transition: width 0.3s ease;
+        }
+        
+        .progress-fill.success { background: var(--success); }
+        
+        .controls {
+            margin: 16px 0;
+            display: flex;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+        
+        .btn {
+            padding: 10px 20px;
+            border: none;
+            border-radius: 6px;
+            font-size: 0.9rem;
+            font-weight: 500;
+            cursor: pointer;
+            transition: opacity 0.2s;
+        }
+        
+        .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+        
+        .btn-primary { background: var(--primary); color: white; }
+        .btn-primary:hover:not(:disabled) { background: var(--primary-dark); }
+        
+        .btn-success { background: var(--success); color: white; }
+        .btn-danger { background: var(--danger); color: white; }
+        
+        .btn-secondary { background: var(--border); color: var(--foreground); }
+        
+        .phase-list { display: grid; gap: 12px; margin-top: 16px; }
+        
+        .phase-item {
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 12px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+        
+        .phase-item:hover { border-color: var(--primary); }
+        
+        .phase-number { font-weight: 500; color: var(--primary); }
+        .phase-status { font-size: 0.75rem; color: var(--muted); }
+        
+        .download-link {
+            display: inline-block;
+            padding: 6px 12px;
+            background: #f1f5f9;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            font-size: 0.75rem;
+            color: var(--muted);
+            white-space: nowrap;
+            text-decoration: none;
+        }
+        
+        .download-link.active {
+            background: #d1fae5;
+            border-color: var(--success);
+            color: #059669;
+        }
+        
+        .alert { padding: 10px; border-radius: 6px; margin: 10px 0; }
+        
+        .alert-error { background: #fee2e2; color: #b91c1c; border: 1px solid #fca5a5; }
+        .alert-success { background: #d1fae5; color: #059669; border: 1px solid #86efac; }
+        
+        .date-range-display {
+            margin-top: 8px;
+        }
+        
+        .date-legend {
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.75rem;
+            color: var(--muted);
+            margin-top: 4px;
+        }
+        
+        .section-title {
+            font-size: 1rem;
+            font-weight: 600;
+            margin: 24px 0 8px;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>Dhan Historical Data Downloader</h1>
+            <p>Download 5 years of 1-minute equity and rolling expiry data in phases</p>
+        </header>
+        
+        <div class="status-card">
+            <div class="status-row">
+                <span class="status-label">Status:</span>
+                <span id="status-badge" class="status-badge stopped">Stopped</span>
+            </div>
+            <div class="status-row">
+                <span class="status-label">Current phase:</span>
+                <span id="current-phase" class="status-value">0</span>
+            </div>
+            <div class="status-row">
+                <span class="status-label">Symbols downloaded:</span>
+                <span id="downloaded-count" class="status-value">0 / 0</span>
+            </div>
+            <div>
+                <div class="progress-bar">
+                    <div class="progress-fill" id="progress-fill" style="width: 0%"></div>
+                </div>
+                <span id="progress-text" class="status-value">0%</span>
+            </div>
+        </div>
+        
+        <div class="status-card" id="date-progress-card">
+            <div class="status-row">
+                <span class="status-label">5-year date range:</span>
+                <span id="date-range" class="status-value">2021-12-20 to 2026-12-19</span>
+            </div>
+            <div>
+                <div class="progress-bar">
+                    <div class="progress-fill success" id="date-progress-fill" style="width: 0%"></div>
+                </div>
+                <span id="date-progress-text" class="status-value">0% of 5 years</span>
+            </div>
+            <div class="date-range-display">
+                <div class="date-legend">
+                    <span id="date-downloaded">0 of 1826 days downloaded</span>
+                    <span id="date-remaining">1826 of 1826 days remaining</span>
+                </div>
+            </div>
+        </div>
+        
+        <div class="controls">
+            <button class="btn btn-primary" id="start-btn">Start Download</button>
+            <button class="btn btn-danger" id="stop-btn" disabled>Stop Download</button>
+            <button class="btn btn-secondary" id="refresh-btn">Refresh Status</button>
+        </div>
+        
+        <div class="section-title">Downloadable Phase Data</div>
+        <div class="phase-list" id="phase-list">
+            <!-- Phases loaded dynamically -->
+        </div>
+        
+        <div class="section-title">5-Year Date Coverage</div>
+        <div class="status-card">
+            <div id="date-details">No download data yet.</div>
+        </div>
+    </div>
+    
+    <script>
+        let totalSymbols = 0;
+        let downloadedSymbols = 0;
+        let running = false;
+        let allPhases = [];
+        
+        async function loadStatus() {
+            try {
+                const response = await fetch('/api/status');
+                const data = await response.json();
+                const state = data.state || {};
+                running = !!state.running;
+                
+                // Status badge
+                const badge = document.getElementById('status-badge');
+                if (running) {
+                    badge.textContent = 'Running';
+                    badge.className = 'status-badge running';
+                } else {
+                    badge.textContent = 'Stopped';
+                    badge.className = 'status-badge stopped';
+                }
+                
+                // Current phase
+                document.getElementById('current-phase').textContent = state.current_phase || 0;
+                
+                // Symbol counts
+                downloadedSymbols = state.downloaded_count || 0;
+                totalSymbols = state.total_count || 0;
+                document.getElementById('downloaded-count').textContent = downloadedSymbols + ' / ' + totalSymbols;
+                
+                // Progress bar
+                const pct = totalSymbols > 0 ? Math.round((downloadedSymbols / totalSymbols) * 100) : 0;
+                document.getElementById('progress-fill').style.width = pct + '%';
+                document.getElementById('progress-text').textContent = pct + '%';
+                
+                // Date progress
+                const dp = state.date_progress || data.date_progress;
+                if (dp) {
+                    document.getElementById('date-range').textContent = dp.start_date + ' to ' + dp.end_date;
+                    const dpct = dp.downloaded_percent || 0;
+                    document.getElementById('date-progress-fill').style.width = dpct + '%';
+                    document.getElementById('date-progress-text').textContent = dpct + '% of 5 years';
+                    document.getElementById('date-downloaded').textContent = (dp.downloaded_days || 0) + ' of ' + (dp.total_days || 0) + ' days downloaded';
+                    document.getElementById('date-remaining').textContent = (dp.remaining_days || 0) + ' of ' + (dp.total_days || 0) + ' days remaining';
+                    document.getElementById('date-details').textContent = 'Total period: ' + dp.total_days + ' days (' + dp.start_date + ' to ' + dp.end_date + '). Downloaded: ' + (dp.downloaded_days || 0) + ' days (' + (dp.downloaded_percent || 0) + '%). Remaining: ' + (dp.remaining_days || 0) + ' days (' + (dp.remaining_percent || 0) + '%).';
+                }
+                
+                // Phase list with download links
+                const phaseList = document.getElementById('phase-list');
+                phaseList.innerHTML = '';
+                
+                allPhases = data.phases || [];
+                
+                allPhases.forEach(phase => {
+                    const isExpiry = phase.startsWith('expiry_');
+                    const phaseNum = phase.split('_')[1] ? phase.split('_')[1].split('.')[0] : 0;
+                    
+                    const status = isExpiry ? 'Expiry Phase ' + phaseNum : 'Equity Phase ' + phaseNum;
+                    
+                    const item = document.createElement('div');
+                    item.className = 'phase-item';
+                    
+                    item.innerHTML = `
+                        <div>
+                            <span class="phase-number">${status}</span>
+                            <div class="phase-status">${downloadedSymbols} / ${totalSymbols} symbols downloaded</div>
+                        </div>
+                        <a href="/download/${isExpiry ? 'expiry' : 'equity'}/phase/${phaseNum}" class="download-link" download>Download Phase ${phaseNum}</a>
+                    `;
+                    phaseList.appendChild(item);
+                });
+                
+                // Button states
+                const startBtn = document.getElementById('start-btn');
+                const stopBtn = document.getElementById('stop-btn');
+                if (running) {
+                    startBtn.disabled = true;
+                    startBtn.textContent = 'Downloading...';
+                    stopBtn.disabled = false;
+                } else {
+                    startBtn.disabled = false;
+                    startBtn.textContent = 'Start Download';
+                    stopBtn.disabled = true;
+                    stopBtn.textContent = 'Stop Download';
+                }
+            } catch (err) {
+                console.error('Failed to load status', err);
+            }
+        }
+        
+        async function startDownload() {
+            const btn = document.getElementById('start-btn');
+            btn.disabled = true;
+            btn.textContent = 'Starting...';
+            try {
+                const response = await fetch('/api/start-download', { method: 'POST' });
+                const data = await response.json();
+                if (data.status === 'started') {
+                    showAlert('success', 'Download started. It will proceed in the background.');
+                } else {
+                    showAlert('error', data.status === 'already_running' ? 'Download already running.' : 'Failed to start download');
+                }
+            } catch (err) {
+                showAlert('error', 'Failed to start download');
+            }
+            await loadStatus();
+        }
+        
+        async function stopDownload() {
+            try {
+                const response = await fetch('/api/stop-download', { method: 'POST' });
+                const data = await response.json();
+                if (data.status === 'stop_requested') {
+                    showAlert('success', 'Stop requested. Download will terminate.');
+                }
+            } catch (err) {
+                showAlert('error', 'Failed to stop download');
+            }
+            await loadStatus();
+        }
+        
+        function showAlert(type, message) {
+            const statusDiv = document.getElementById('status');
+            const alertDiv = document.createElement('div');
+            alertDiv.className = 'alert alert-' + type;
+            alertDiv.textContent = message;
+            statusDiv.insertBefore(alertDiv, statusDiv.firstElementChild);
+            
+            setTimeout(() => alertDiv.remove(), 5000);
+        }
+        
+        // Initial load
+        loadStatus();
+        
+        // Polling for live status
+        setInterval(loadStatus, 2000);
+        
+        // Button handlers
+        document.getElementById('start-btn').addEventListener('click', startDownload);
+        document.getElementById('stop-btn').addEventListener('click', stopDownload);
+        document.getElementById('refresh-btn').addEventListener('click', loadStatus);
+    </script>
+</body>
+</html>
