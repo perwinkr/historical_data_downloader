@@ -101,6 +101,7 @@ The implementation attempts five-year 1-minute equity coverage in 90-day windows
 
 ## Audit fixes applied
 - Root cause of the run ending with `run_status: error` / `NameError`: the end-of-run rolling-option probe referenced `config.START_DATE` without importing `config` in `app.py`. The import was added; the probe can no longer abort a completed download.
+- Root cause of stale/resumed progress being wrong: error-only phase files were marked finished, `downloaded_count` was shared across all 1-minute windows, and failed checkpoint entries were reused. `_dataset_finished()` now requires real rows on disk, completed phases with only errors are retried, and failed checkpoint entries are removed so the symbol is re-fetched. `resume_check` records the verifier result on each start.
 - Correct Dhan auth headers (`access-token` + `client-id`) instead of Bearer.
 - Correct API endpoints (`/v2/charts/historical`, `/v2/charts/intraday`, `/v2/charts/rollingoption`, `/v2/profile`).
 - Scrip master filtered to NSE / segment E / instrument EQUITY / series EQ; test scrips excluded.

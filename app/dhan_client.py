@@ -711,12 +711,26 @@ class DhanClient:
         except NotImplementedError:
             return config.EQUITY_SYMBOLS
 
-    def _dataset_finished(self, kind, symbols, phase_size):
+    def _dataset_finished(self, kind, symbols, phase_size, phase_path_fn=None):
         total_phases = (len(symbols) + phase_size - 1) // phase_size
-        records = []
+        if total_phases <= 0:
+            return False
+        state = self.get_download_state()
         for phase_index in range(1, total_phases + 1):
-            records.append(self.get_download_state().get(f"{kind}_phase_{phase_index}_finished", False))
-        return total_phases > 0 and all(records)
+            if state.get(f"{kind}_phase_{phase_index}_finished") is not True:
+                return False
+            if phase_path_fn:
+                path = phase_path_fn(phase_index)
+                if not os.path.exists(path):
+                    return False
+                try:
+                    with open(path, "r", newline="", encoding="utf-8") as f:
+                        if not any(r.get("symbol") and not r.get("error")
+                                   for r in csv.DictReader(f)):
+                            return False
+                except (OSError, csv.Error):
+                    return False
+        return True
 
     def _download_phased(self, kind, symbols, phase_size, fetch_symbol, progress_callback=None):
         """Download phases continuously, checkpointing each symbol for resume."""
@@ -725,9 +739,6 @@ class DhanClient:
         state = self.get_download_state()
         completed_phases = set(state.get("completed_phases") or [])
         completed_phases.update(state.get("confirmed") or [])
-        if self._dataset_finished(kind, symbols, phase_size):
-            logger.info("Skipping already complete dataset %s", kind)
-            return 0
         phase_prefixes = {
             "equity_daily": "phase_",
             "equity_1m": "intraday_phase_",
@@ -741,6 +752,12 @@ class DhanClient:
             prefix = phase_prefixes[kind]
         internal_dir = config.INTERNAL_DIR
         os.makedirs(internal_dir, exist_ok=True)
+        if self._dataset_finished(
+            kind, symbols, phase_size,
+            lambda n: os.path.join(internal_dir, f"{prefix}{n}.csv"),
+        ):
+            logger.info("Skipping already complete dataset %s", kind)
+            return 0
 
         for offset in range(0, total_symbols, phase_size):
             if is_stop_requested():
@@ -754,8 +771,20 @@ class DhanClient:
             )
 
             if phase_key in completed_phases and os.path.exists(phase_path):
-                downloaded_symbols.extend(phase_symbols)
-                continue
+                # A completed phase must contain real rows, not only error rows.
+                real_rows = False
+                try:
+                    with open(phase_path, "r", newline="", encoding="utf-8") as f:
+                        for row in csv.DictReader(f):
+                            if row.get("symbol") and not row.get("error"):
+                                real_rows = True
+                                break
+                except (OSError, csv.Error):
+                    real_rows = False
+                if real_rows:
+                    downloaded_symbols.extend(phase_symbols)
+                    continue
+                logger.warning("Phase %s has no valid rows; retrying", phase_path)
 
             records = load_phase_checkpoint(checkpoint_path)
             for idx, symbol in enumerate(phase_symbols):
@@ -765,6 +794,9 @@ class DhanClient:
                 if saved and "data" in saved:
                     downloaded_symbols.append(symbol)
                     continue
+                if saved and "error" in saved:
+                    # Previous attempt failed; retry instead of reusing the error.
+                    records.pop(symbol, None)
 
                 update_heartbeat(symbol)
                 try:
