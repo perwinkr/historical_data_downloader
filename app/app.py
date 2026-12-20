@@ -11,6 +11,7 @@ import config
 from config import (DHAN_CLIENT_ID, DHAN_CLIENT_SECRET, DHAN_ACCESS_TOKEN,
                     DHAN_API_BASE_URL, DOWNLOAD_DIR, PHASES_DIR, INTERNAL_DIR,
                     EXPORTS_DIR, EQUITY_DIR, EXPIRY_DIR, START_DATE, END_DATE)
+import instruments
 from dhan_client import (DhanClient, set_stop_requested, is_stop_requested,
                          confirm_phase_download, save_access_token, save_env_values,
                          reset_heartbeat, get_heartbeat, build_download_exports,
@@ -479,6 +480,26 @@ def generate_token_route():
         # Exception messages may contain request details; never log auth request URLs.
         logger.error("Manual token generation failed (%s)", type(e).__name__)
         return jsonify({"status": "error", "error": "Token generation failed; check the credentials and Dhan service status."}), 400
+
+
+@app.route("/api/universe")
+def universe_route():
+    """Show the F&O-matched universe derived from Dhan's detailed master."""
+    refresh = request.args.get("refresh", "").lower() == "true"
+    try:
+        universe = instruments.build_fo_universe(force_refresh=refresh)
+        instruments.save_universe_snapshot(universe)
+        return jsonify({
+            "equity_count": len(universe["equities"]),
+            "futures_count": len(universe["futures"]),
+            "options_count": len(universe["options"]),
+            "matched_count": len(universe["matched"]),
+            "symbols": [item["symbol"] for item in universe["matched"]],
+            "source": universe["source"],
+        })
+    except Exception as exc:
+        logger.error("Universe build failed (%s)", type(exc).__name__)
+        return jsonify({"status": "error", "error": "Could not build the instrument universe."}), 502
 
 
 @app.route("/api/token-status")

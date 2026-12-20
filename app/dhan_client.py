@@ -630,14 +630,36 @@ class DhanClient:
 
     def _security_id(self, symbol):
         mapping = self._security_map()
-        if symbol not in mapping:
-            raise ValueError(f"No NSE_EQ security ID found for symbol '{symbol}'")
-        return mapping[symbol]
+        if symbol in mapping:
+            return mapping[symbol]
+        try:
+            import instruments
+            ids = instruments.security_ids()
+            if symbol in ids:
+                return str(ids[symbol])
+        except Exception:
+            pass
+        raise ValueError(f"No NSE_EQ security ID found for symbol '{symbol}'")
 
     def get_equity_symbols(self):
-        """All configured symbols, or every NSE_EQ symbol from the scrip master."""
+        """Configured symbols, or the NSE equities that have F&O contracts.
+
+        The matched universe comes from Dhan's detailed security master. If the
+        detailed master is unavailable, fall back to all NSE_EQ symbols in the
+        compact master so a download can still proceed.
+        """
         if config.EQUITY_SYMBOLS:
             return config.EQUITY_SYMBOLS
+        if str(os.getenv("FO_UNIVERSE_ONLY", "true")).lower() == "true":
+            try:
+                import instruments
+                matched = instruments.matched_symbols()
+                if matched:
+                    return matched
+                logger.warning("F&O universe empty; falling back to all NSE_EQ symbols")
+            except Exception as exc:
+                logger.warning("F&O universe unavailable (%s); using compact scrip master",
+                               type(exc).__name__)
         return sorted(self._security_map().keys())
 
     def download_historical_data(self, symbol, from_date, to_date, timeframe="1minute"):

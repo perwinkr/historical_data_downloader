@@ -318,6 +318,17 @@
             </div>
         </div>
         
+        <div class="status-card">
+            <div class="status-row">
+                <span class="status-label">Instrument universe:</span>
+                <span id="universe-status" class="status-value">Loading…</span>
+            </div>
+            <div class="phase-status" style="margin-top:8px;">Matched from Dhan's detailed security master: NSE EQ stocks that have both futures (FUTSTK) and options (OPTSTK), with their Dhan security IDs.</div>
+            <div class="controls" style="margin-top:10px;">
+                <button class="btn btn-secondary" id="refresh-universe-btn">Refresh Universe</button>
+            </div>
+        </div>
+
         <p style="font-size: 0.85rem; color: var(--muted);">The downloader automatically advances between CSV phases. Stop is graceful; Start resumes from the last saved symbol checkpoint. Completed phases do not need manual confirmation.</p>
         <div class="controls">
             <button class="btn btn-primary" id="start-btn">Start / Resume Download</button>
@@ -515,6 +526,26 @@
             setTimeout(() => alertDiv.remove(), 5000);
         }
         
+        async function loadUniverse(refresh) {
+            const el = document.getElementById('universe-status');
+            try {
+                const response = await fetch('api/universe' + (refresh ? '?refresh=true' : ''));
+                const data = await response.json();
+                if (!response.ok || data.status === 'error') {
+                    el.textContent = 'Unavailable: ' + (data.error || 'error');
+                    el.style.color = 'var(--danger)';
+                    return;
+                }
+                el.textContent = data.matched_count + ' F&O stocks matched (from ' +
+                    data.equity_count + ' NSE EQ equities; ' + data.futures_count +
+                    ' with futures, ' + data.options_count + ' with options)';
+                el.style.color = 'var(--success)';
+            } catch (err) {
+                el.textContent = 'Could not load instrument universe';
+                el.style.color = 'var(--danger)';
+            }
+        }
+
         async function checkToken() {
             const el = document.getElementById('token-status');
             try {
@@ -626,6 +657,7 @@
         loadStatus();
         checkToken();
         loadTokenAutomation();
+        loadUniverse(false);
         
         // Polling for live status
         setInterval(loadStatus, 2000);
@@ -637,6 +669,13 @@
         document.getElementById('generate-token-btn').addEventListener('click', generateToken);
         document.getElementById('check-token-btn').addEventListener('click', checkToken);
         document.getElementById('configure-token-automation-btn').addEventListener('click', configureTokenAutomation);
+        document.getElementById('refresh-universe-btn').addEventListener('click', async function (e) {
+            e.target.disabled = true;
+            e.target.textContent = 'Refreshing…';
+            await loadUniverse(true);
+            e.target.disabled = false;
+            e.target.textContent = 'Refresh Universe';
+        });
 
         document.getElementById('phase-list').addEventListener('click', async function (e) {
             const btn = e.target.closest('.delete-download-btn');

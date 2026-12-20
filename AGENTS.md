@@ -13,10 +13,18 @@ The original target was "5 years of 1-minute data for all equity stocks + 5 year
 
 The implementation attempts five-year 1-minute equity coverage in 90-day windows and includes OI from the intraday endpoint. It also keeps the documented five-year daily endpoint as a separate dataset. Rolling-option OI is probed once at the end of a run; only when Dhan accepts the request is it treated as available. Only descriptive, completed CSV exports are published to users; internal phase/checkpoint files are hidden.
 
+## Instrument universe (F&O-matched)
+- `app/instruments.py` downloads and caches Dhan's **detailed** security master (`https://images.dhan.co/api-data/api-scrip-master-detailed.csv`, refreshed daily) and derives the current NSE tradable universe from it.
+- `build_fo_universe()` builds: all NSE/EQ equities (`SECURITY_ID` → `UNDERLYING_SYMBOL`, the real trading ticker), underlying IDs with FUTSTK futures, underlying IDs with OPTSTK options, and the **matched** set that has both futures and options. `TEST` scrips are excluded.
+- The downloader's `get_equity_symbols()` uses these matched symbols by default (`FO_UNIVERSE_ONLY=true`); the compact scrip master remains the fallback if the detailed master is unavailable. `_security_id()` resolves IDs from the matched universe as well as the compact map.
+- `/api/universe` exposes counts and matched symbols; `?refresh=true` forces a fresh master download, and a snapshot is written to `data/phases/fo_universe.json`. The UI shows the matched count.
+- The NSE pre-open page (user-supplied URL) is client-rendered and its data API is not reachable from the VPS, so it cannot be scraped reliably. Per user decision, the authoritative Dhan detailed master is used as the current-universe source; no NSE scraping is attempted.
+
 ## Repository layout
 - `app/`
-  - `app.py` — Flask routes: `/`, `/api/status`, `/api/start-download`, `/api/stop-download`, `/api/generate-token`, `/api/token-automation`, `/api/token-status`, `/download/files/<filename>`
-  - `config.py` — env loading, 5-year date range, directories, `REQUEST_DELAY`
+  - `app.py` — Flask routes: `/`, `/api/status`, `/api/universe`, `/api/start-download`, `/api/stop-download`, `/api/generate-token`, `/api/token-automation`, `/api/token-status`, `/download/files/<filename>`
+  - `config.py` — env loading, 5-year date range, directories, `REQUEST_DELAY`, export size settings
+  - `instruments.py` — Dhan detailed-master download/cache and F&O-matched universe builder
   - `dhan_client.py` — `DhanClient` class, Dhan API calls, scrip-master symbol map, resumable phase loops, stop flag, and persisted state
   - `templates/index.html` — UI: status, daily token automation setup/status, manual token fallback, Start/Stop/Resume, date progress, and descriptive export links
   - `gunicorn.conf.py`, `requirements.txt`
@@ -27,7 +35,7 @@ The implementation attempts five-year 1-minute equity coverage in 90-day windows
 ## Class design
 - **`DhanClient`** (`dhan_client.py`) — single class. Owns a `requests.Session` with Dhan headers (`access-token`, `client-id`), client credentials, base URL, and methods:
   - Token: `generate_access_token(pin, totp)`, `verify_access_token()`
-  - Symbols: `_security_map()`, `_security_id(symbol)`, `get_equity_symbols()`, `_symbols_or_default()`
+  - Symbols: `_security_map()`, `_security_id(symbol)` (detailed-master IDs first), `get_equity_symbols()` (F&O-matched by default), `_symbols_or_default()`
   - Data: `download_historical_data()`, `download_intraday_data()`, `download_rolling_expiry_data()`
   - Orchestration: `download_5year_equity_daily()`, `download_recent_equity_1min()` (21 90-day windows), `download_5year_rolling_expiry()`, `_download_phased()`
   - Exports: `build_download_exports()` merges completed phases into 200–500 MB descriptive CSVs and writes a manifest.
