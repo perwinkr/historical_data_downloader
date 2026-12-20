@@ -167,6 +167,14 @@
             border-color: var(--success);
             color: #059669;
         }
+
+        .download-link.disabled {
+            background: #fee2e2;
+            border-color: var(--danger);
+            color: var(--danger);
+            pointer-events: none;
+            opacity: 0.8;
+        }
         
         .alert { padding: 10px; border-radius: 6px; margin: 10px 0; }
         
@@ -424,10 +432,12 @@
                     details.append(name, info);
                     const actions = document.createElement('div');
                     const link = document.createElement('a');
+                    const valid = file.valid !== false;
                     link.href = 'download/files/' + encodeURIComponent(file.filename);
-                    link.className = 'download-link';
-                    link.textContent = 'Download CSV';
-                    link.setAttribute('download', file.filename);
+                    link.className = 'download-link' + (valid ? '' : ' disabled');
+                    link.textContent = valid ? 'Download CSV' : 'Data invalid — withheld';
+                    if (valid) link.setAttribute('download', file.filename);
+                    else link.setAttribute('aria-disabled', 'true');
                     const removeBtn = document.createElement('button');
                     removeBtn.className = 'btn btn-sm btn-danger delete-download-btn';
                     removeBtn.textContent = 'Downloaded — Delete';

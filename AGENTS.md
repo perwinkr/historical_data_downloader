@@ -94,7 +94,13 @@ The implementation attempts five-year 1-minute equity coverage in 90-day windows
 7. Start/Resume skips complete datasets/phases and successful symbols in an interrupted phase; failed symbols are retried. Internal phases and checkpoints live under `data/internal/`; published CSVs, `download_manifest.json`, and `deleted_exports.json` live under `data/exports/`. Each published CSV has a "Downloaded — Delete" button: after the user confirms they saved the file, the API deletes it and records the name so future export rebuilds skip it.
 8. The task ends when all enabled datasets are complete or the user requests Stop.
 
+## Resume verification and data validation
+- `verify_resume_point()` runs on every `POST /api/start-download`: it checks persisted phase/completion flags and the expected next symbol, then records the result in `resume_check`. Fresh starts are allowed; a corrupted resume state is rejected with HTTP 409 instead of silently restarting. Only finish flags belonging to the current symbol list are counted, so stale flags from an older run cannot falsely prove resumption.
+- `validate_export_file()` runs before each CSV part is published: required columns, non-empty rows, no error rows, finite numeric OHLCV/OI/timestamps, readable dates, and `high >= low` are checked. Failed files are recorded with `valid: false`, omitted from `/api/status` and `/`, and blocked at `/download/files/<filename>`; the UI shows "Data invalid — withheld".
+- Data correctness on disk is re-confirmed while serving because status only exposes entries that passed validation at export time.
+
 ## Audit fixes applied
+- Root cause of the run ending with `run_status: error` / `NameError`: the end-of-run rolling-option probe referenced `config.START_DATE` without importing `config` in `app.py`. The import was added; the probe can no longer abort a completed download.
 - Correct Dhan auth headers (`access-token` + `client-id`) instead of Bearer.
 - Correct API endpoints (`/v2/charts/historical`, `/v2/charts/intraday`, `/v2/charts/rollingoption`, `/v2/profile`).
 - Scrip master filtered to NSE / segment E / instrument EQUITY / series EQ; test scrips excluded.

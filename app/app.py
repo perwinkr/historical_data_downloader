@@ -7,13 +7,14 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import pyotp
 from flask import Flask, send_file, send_from_directory, jsonify, request, render_template, abort
+import config
 from config import (DHAN_CLIENT_ID, DHAN_CLIENT_SECRET, DHAN_ACCESS_TOKEN,
                     DHAN_API_BASE_URL, DOWNLOAD_DIR, PHASES_DIR, INTERNAL_DIR,
                     EXPORTS_DIR, EQUITY_DIR, EXPIRY_DIR, START_DATE, END_DATE)
 from dhan_client import (DhanClient, set_stop_requested, is_stop_requested,
                          confirm_phase_download, save_access_token, save_env_values,
                          reset_heartbeat, get_heartbeat, build_download_exports,
-                         rolling_oi_probe,
+                         rolling_oi_probe, verify_resume_point,
                          EQUITY_PHASE_SIZE, EXPIRY_PHASE_SIZE)
 
 app = Flask(__name__)
@@ -245,9 +246,10 @@ def list_download_files():
         if not filename or os.path.basename(filename) != filename:
             continue
         path = os.path.join(EXPORTS_DIR, filename)
-        if os.path.isfile(path):
+        if os.path.isfile(path) and item.get("valid") is not False:
             entry = dict(item)
             entry["size_bytes"] = os.path.getsize(path)
+            entry["valid"] = True
             available.append(entry)
     return sorted(available, key=lambda item: item.get("filename", ""))
 
@@ -357,8 +359,8 @@ def download_data_file(filename):
     """Serve only manifest-listed, completed export CSVs."""
     if os.path.basename(filename) != filename or not filename.endswith(".csv"):
         abort(404)
-    if not any(item.get("filename") == filename for item in list_download_files()):
-        abort(404, description="Download file not found")
+    if filename not in {item.get("filename") for item in list_download_files()}:
+        abort(404, description="Download file not found or withheld by validation")
     return send_from_directory(
         EXPORTS_DIR, filename, as_attachment=True, mimetype="text/csv"
     )
@@ -580,11 +582,23 @@ def start_download_route():
         })
 
     previous_state = client.get_download_state()
+    resume_ok, resume_report = verify_resume_point(
+        previous_state, symbols, EQUITY_PHASE_SIZE, "equity_daily"
+    )
+    logger.info("Resume check: %s", resume_report)
+    fresh_start = not previous_state.get("completed_phases") and not previous_state.get("current_symbol")
+    if not resume_ok and not fresh_start:
+        return jsonify({
+            "status": "error",
+            "error": "Resume check failed: no valid checkpoint found. Start a fresh download.",
+            "resume_check": resume_report,
+        }), 409
     client._update_download_state(
         previous_state.get("current_phase", 0),
         previous_state.get("downloaded_count", 0),
         previous_state.get("total_count", len(symbols)),
         running=True, run_status="running", last_error=None,
+        resume_check=resume_report,
     )
     DOWNLOAD_RUNNING = True
     download_thread = threading.Thread(

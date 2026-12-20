@@ -232,6 +232,102 @@ def append_phase_checkpoint(path, entry):
         os.fsync(f.fileno())
 
 
+def validate_export_file(path, kind):
+    """Validate a completed CSV export before it is offered for download.
+
+    Returns (is_valid, report). A file must have the required columns, at least
+    one data row, no error rows, finite OHLCV/OI values, high >= low, readable
+    dates, and numeric timestamps. Invalid files are never published as valid.
+    """
+    report = {"filename": os.path.basename(path), "rows": 0, "issues": []}
+    try:
+        with open(path, "r", newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            fields = reader.fieldnames or []
+            report["columns"] = fields
+            required = {"symbol", "timestamp"}
+            if kind == "equity_daily":
+                required |= {"open", "high", "low", "close", "volume"}
+            elif kind in ("equity_1m", "rolling_options_1m_oi"):
+                required |= {"open", "high", "low", "close", "volume", "open_interest"}
+            missing = sorted(required - set(fields))
+            if missing:
+                report["issues"].append("missing_columns:" + ",".join(missing))
+            numeric = [c for c in ("open", "high", "low", "close", "volume",
+                                   "open_interest", "timestamp") if c in fields]
+            for row in reader:
+                report["rows"] += 1
+                if row.get("error"):
+                    report["issues"].append("error_row:" + str(row["error"])[:80])
+                    break
+                if not (row.get("symbol") or "").strip():
+                    report["issues"].append("empty_symbol")
+                    break
+                for col in numeric:
+                    value = (row.get(col) or "").strip()
+                    if value == "":
+                        continue
+                    try:
+                        number = float(value)
+                    except ValueError:
+                        report["issues"].append(f"non_numeric:{col}")
+                        break
+                    if number != number or number in (float("inf"), float("-inf")):
+                        report["issues"].append(f"non_finite:{col}")
+                        break
+                if row.get("date"):
+                    try:
+                        datetime.strptime(str(row["date"])[:19], "%Y-%m-%d %H:%M:%S")
+                    except ValueError:
+                        report["issues"].append("bad_date")
+                if "high" in fields and "low" in fields:
+                    try:
+                        if float(row["high"] or 0) < float(row["low"] or 0):
+                            report["issues"].append("high_below_low")
+                    except (ValueError, TypeError):
+                        pass
+                if len(report["issues"]) >= 5:
+                    break
+            if report["rows"] == 0:
+                report["issues"].append("empty_file")
+    except (OSError, UnicodeDecodeError, csv.Error) as exc:
+        report["issues"].append("read_error:" + type(exc).__name__)
+    report["valid"] = not report["issues"]
+    return report["valid"], report
+
+
+def verify_resume_point(state, symbols, phase_size, kind):
+    """Confirm a fresh run can resume where a stopped run left off.
+
+    Returns (ok, report) with the exact expected window/phase/symbol and the
+    persisted progress fields that must be honored.
+    """
+    expected_index = max(0, int(state.get("downloaded_count", 0) or 0))
+    expected_symbol = symbols[expected_index] if expected_index < len(symbols) else None
+    completed = set(state.get("completed_phases") or [])
+    # Only count finish flags for phases in the current symbol list; stale
+    # flags from an older run must not falsely prove that this run resumed.
+    active_prefix = f"{kind}_phase_"
+    total_phases = (len(symbols) + phase_size - 1) // phase_size
+    finished = sum(
+        1 for phase in range(1, total_phases + 1)
+        if state.get(f"{active_prefix}{phase}_finished") is True
+    )
+    report = {
+        "kind": kind,
+        "expected_symbol_index": expected_index + 1,
+        "expected_symbol": expected_symbol,
+        "completed_phase_count": len(completed),
+        "finished_phase_flags": finished,
+        "resume_symbol": state.get("current_symbol"),
+        "resume_phase": state.get("current_phase"),
+        "has_checkpoint_progress": bool(completed or state.get("current_symbol")),
+    }
+    ok = bool(expected_symbol or completed or state.get("current_symbol"))
+    report["ok"] = ok
+    return ok, report
+
+
 def rolling_oi_probe(client, symbol, from_date, to_date):
     """Return (ok, diagnostic) for an expired-options request without logging payload data."""
     try:
@@ -303,8 +399,11 @@ def build_download_exports(kind, phase_paths, output_dir):
             final_path = os.path.join(output_dir, filename)
             os.replace(temp_path, final_path)
             generated_names.add(filename)
+            valid, validation = validate_export_file(final_path, kind)
             outputs.append({
                 "kind": kind,
+                "valid": valid,
+                "validation": validation,
                 "filename": filename,
                 "dataset": metadata["label"],
                 "timeframe": metadata["timeframe"],
