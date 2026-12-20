@@ -248,13 +248,17 @@ def validate_export_file(path, kind):
             required = {"symbol", "timestamp"}
             if kind == "equity_daily":
                 required |= {"open", "high", "low", "close", "volume"}
-            elif kind in ("equity_1m", "rolling_options_1m_oi"):
+            elif kind == "equity_1m":
                 required |= {"open", "high", "low", "close", "volume", "open_interest"}
+            elif kind == "rolling_options_1m_oi":
+                required |= {"open", "high", "low", "close", "volume", "oi",
+                             "iv", "strike", "spot", "option_side"}
             missing = sorted(required - set(fields))
             if missing:
                 report["issues"].append("missing_columns:" + ",".join(missing))
             numeric = [c for c in ("open", "high", "low", "close", "volume",
-                                   "open_interest", "timestamp") if c in fields]
+                                   "open_interest", "oi", "iv", "strike", "spot",
+                                   "timestamp") if c in fields]
             for row in reader:
                 report["rows"] += 1
                 if row.get("error"):
@@ -328,12 +332,18 @@ def verify_resume_point(state, symbols, phase_size, kind):
     return ok, report
 
 
-def rolling_oi_probe(client, symbol, from_date, to_date):
-    """Return (ok, diagnostic) for an expired-options request without logging payload data."""
+def rolling_oi_probe(client, security_id, from_date, to_date):
+    """Return (ok, diagnostic) for a one-day rolling-options request."""
     try:
-        result = client.download_rolling_expiry_data(symbol, from_date, to_date)
-        client._check_api_result(result)
-        return True, "accepted"
+        result = client.download_rolling_expiry_data(security_id, from_date, to_date)
+        data = result.get("data") or {}
+        if not isinstance(data.get("ce"), dict):
+            return False, "missing_ce_data"
+        missing = [f for f in client.ROLLING_FIELDS + ["timestamp"]
+                   if not isinstance(data["ce"].get(f), list)]
+        if missing:
+            return False, "missing_fields:" + ",".join(missing)
+        return True, "accepted_all_fields"
     except Exception as exc:
         response = getattr(exc, "response", None)
         return False, f"http_{getattr(response, 'status_code', 'transport_error')}"
@@ -700,29 +710,90 @@ class DhanClient:
         finally:
             time.sleep(config.REQUEST_DELAY)
 
-    def download_rolling_expiry_data(self, symbol, from_date, to_date,
-                                     expiry_flag="WEEK", expiry_code=1,
-                                     instrument="OPTSTK"):
-        """Download rolling expired-options candles including OI (max 30 days/call)."""
+    ROLLING_FIELDS = ["open", "high", "low", "close", "volume", "oi",
+                      "iv", "strike", "spot"]
+
+    def download_rolling_expiry_data(self, security_id, from_date, to_date,
+                                     expiry_flag="MONTH", expiry_code=1,
+                                     instrument="OPTIDX", option_type="CALL",
+                                     strike="ATM", interval=1, delay=None):
+        """Fetch one day of rolling expired-options data with all OI fields.
+
+        Dhan accepts a single day per call; a longer range returns HTTP 400.
+        `security_id` is the underlying's Dhan security ID (may be numeric).
+        """
         payload = {
-            "securityId": self._security_id(symbol),
+            "securityId": str(security_id),
             "exchangeSegment": "NSE_FNO",
             "instrument": instrument,
             "expiryFlag": expiry_flag,
             "expiryCode": expiry_code,
-            "strike": "ATM",
-            "drvOptionType": "CALL",
-            "requiredData": ["open", "high", "low", "close", "volume", "oi", "spot"],
+            "strike": strike,
+            "drvOptionType": option_type,
+            "requiredData": list(self.ROLLING_FIELDS),
             "fromDate": from_date,
             "toDate": to_date,
-            "interval": 1,
+            "interval": interval,
         }
         try:
             result = self._request("POST", "/charts/rollingoption", json=payload)
             self._check_api_result(result)
+            data = result.get("data") if isinstance(result, dict) else None
+            if not isinstance(data, dict):
+                raise RuntimeError("Rolling-options response has no data object")
             return result
         finally:
-            time.sleep(config.REQUEST_DELAY)
+            time.sleep(config.REQUEST_DELAY if delay is None else delay)
+
+    def download_rolling_options_range(self, security_id, start_date, end_date,
+                                       progress_callback=None, delay=None, **kwargs):
+        """Download rolling options day-by-day and validate every field.
+
+        Returns a flat list of rows with symbol, timestamp, date, and all
+        requested parameters (oi, iv, strike, spot, OHLC, volume).
+        """
+        rows = []
+        current = datetime.strptime(start_date, "%Y-%m-%d").date()
+        end = datetime.strptime(end_date, "%Y-%m-%d").date()
+        day = 0
+        while current <= end:
+            if is_stop_requested():
+                break
+            day += 1
+            day_str = current.isoformat()
+            update_heartbeat(f"rolling:{day_str}")
+            try:
+                result = self.download_rolling_expiry_data(
+                    security_id, day_str, day_str, delay=delay, **kwargs
+                )
+                for side in ("ce", "pe"):
+                    payload = (result.get("data") or {}).get(side)
+                    if not isinstance(payload, dict):
+                        continue
+                    missing = [field for field in self.ROLLING_FIELDS + ["timestamp"]
+                               if not isinstance(payload.get(field), list)]
+                    if missing:
+                        raise RuntimeError("missing_fields:" + ",".join(missing))
+                    count = min(len(payload[field]) for field in
+                                self.ROLLING_FIELDS + ["timestamp"])
+                    for i in range(count):
+                        row = {"symbol": str(security_id), "option_side": side.upper()}
+                        for field in self.ROLLING_FIELDS + ["timestamp"]:
+                            row[field] = payload[field][i]
+                        try:
+                            row["date"] = datetime.fromtimestamp(
+                                float(row["timestamp"])).strftime("%Y-%m-%d %H:%M:%S")
+                        except (ValueError, TypeError, OSError):
+                            row["date"] = ""
+                        rows.append(row)
+            except Exception as exc:
+                logger.warning("Rolling options %s failed: %s", day_str, type(exc).__name__)
+            if progress_callback:
+                progress_callback(day, (end - current).days + 1, day_str, len(rows))
+            current += timedelta(days=1)
+            # Throttle below Dhan's per-user rate limit on rollingoption.
+            time.sleep(1.5 if delay is None else delay)
+        return rows
 
     def _symbols_or_default(self, symbols):
         """Resolve symbol list: explicit, config, or error."""
@@ -918,16 +989,49 @@ class DhanClient:
         return self.download_5year_equity_daily(symbols, progress_callback)
 
     def download_5year_rolling_expiry(self, symbols=None, progress_callback=None):
-        """Download rolling expiry data continuously with resumable phases."""
-        symbols = self._symbols_or_default(symbols)
-        logger.info("Starting rolling expiry OI download for %s symbols", len(symbols))
-        return self._download_phased(
-            "rolling_options_1m_oi", symbols, EXPIRY_PHASE_SIZE,
-            lambda symbol: self.download_rolling_expiry_data(
-                symbol, config.END_DATE, config.TIMEFRAME
-            ),
-            progress_callback,
-        )
+        """Download five years of rolling-options OI day-by-day for F&O underlyings."""
+        try:
+            import instruments
+            fo_ids = instruments.security_ids()
+        except Exception:
+            fo_ids = {}
+        if symbols is None and fo_ids:
+            targets = sorted(fo_ids.items())
+        else:
+            targets = [(symbol, self._security_id(symbol))
+                       for symbol in (symbols or self._symbols_or_default(None))]
+        total = len(targets)
+        written = 0
+        for idx, (symbol, security_id) in enumerate(targets, 1):
+            if is_stop_requested():
+                break
+            update_heartbeat(f"rolling:{symbol}")
+            rows = self.download_rolling_options_range(
+                security_id, config.START_DATE, config.END_DATE,
+                progress_callback=progress_callback,
+            )
+            if not rows:
+                logger.warning("No rolling-options rows for %s", symbol)
+                continue
+            required = {"oi", "iv", "strike", "spot", "open", "high", "low",
+                        "close", "volume", "timestamp"}
+            if not all(required.issubset(row) for row in rows):
+                logger.warning("Rolling-options rows for %s failed field validation", symbol)
+                continue
+            path = os.path.join(config.INTERNAL_DIR, f"rolling_{symbol}.csv")
+            os.makedirs(config.INTERNAL_DIR, exist_ok=True)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fields = ["symbol", "date"] + self.ROLLING_FIELDS + ["timestamp", "option_side"]
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+                writer.writeheader()
+                writer.writerows(rows)
+            written += len(rows)
+            self._update_download_state(
+                idx, written, total, running=True, current_kind="rolling_options_1m_oi",
+                current_symbol=symbol,
+            )
+        return written
 
     def _update_download_state(self, phase_number, downloaded_count, total_count,
                                running=False, completed_phase=None, **details):

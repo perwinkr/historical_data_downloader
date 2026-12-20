@@ -515,6 +515,7 @@ def _download_loop(progress_callback, symbols):
     global DOWNLOAD_RUNNING
     daily_exports = []
     intraday_exports = []
+    rolling_exports = []
     try:
         client.download_5year_equity_daily(symbols=symbols, progress_callback=progress_callback)
         if not is_stop_requested():
@@ -526,12 +527,15 @@ def _download_loop(progress_callback, symbols):
         oi_status = "not_attempted"
         if not is_stop_requested():
             ok, diagnostic = rolling_oi_probe(
-                client, "RELIANCE", config.START_DATE, config.END_DATE
+                client, "13", config.END_DATE, config.END_DATE
             )
             oi_status = "available" if ok else f"unavailable_{diagnostic}"
+            if ok:
+                client.download_5year_rolling_expiry(progress_callback=progress_callback)
+                rolling_exports = _export_internal_phases("rolling_options_1m_oi", "rolling_")
         stopped = is_stop_requested()
         current = client.get_download_state()
-        exports_present = daily_exports + intraday_exports or list_download_files()
+        exports_present = daily_exports + intraday_exports + rolling_exports or list_download_files()
         client._update_download_state(
             current.get("current_phase", 0),
             current.get("downloaded_count", 0),
@@ -541,7 +545,7 @@ def _download_loop(progress_callback, symbols):
             dataset_status={
                 "equity_daily": "available" if any(x.get("kind") == "equity_daily" for x in exports_present) else "pending_resume" if stopped else "no_data",
                 "equity_1m": "available" if any(x.get("kind") == "equity_1m" for x in exports_present) else "pending_resume" if stopped else "no_data",
-                "rolling_options_1m_oi": oi_status,
+                "rolling_options_1m_oi": "available" if rolling_exports else oi_status,
             },
             current_symbol=None,
             last_error=None,
